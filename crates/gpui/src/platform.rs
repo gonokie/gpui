@@ -3,7 +3,7 @@ mod keyboard;
 mod keystroke;
 mod platform_info;
 
-#[cfg(all(target_os = "linux", feature = "wayland"))]
+#[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
 #[expect(missing_docs)]
 pub mod layer_shell;
 
@@ -901,6 +901,8 @@ impl WindowButtonLayout {
                     "minimize" => Some(WindowButton::Minimize),
                     "maximize" => Some(WindowButton::Maximize),
                     "close" => Some(WindowButton::Close),
+                    // Valid GNOME and GTK names that GPUI doesn't draw.
+                    "appmenu" | "menu" | "icon" | "spacer" => None,
                     other => {
                         unrecognized.push(other.to_string());
                         None
@@ -1387,7 +1389,7 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     }
     fn start_window_resize(&self, _edge: ResizeEdge) {}
     fn set_exclusive_zone(&self, _zone: Pixels) {}
-    #[cfg(all(target_os = "linux", feature = "wayland"))]
+    #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
     fn set_exclusive_edge(&self, _edge: layer_shell::Anchor) {}
     fn set_input_region(&self, _region: Option<&[Bounds<Pixels>]>) {}
     fn window_decorations(&self) -> Decorations {
@@ -2996,7 +2998,7 @@ pub enum WindowKind {
 
     /// A Wayland LayerShell window, used to draw overlays or backgrounds for applications such as
     /// docks, notifications or wallpapers.
-    #[cfg(all(target_os = "linux", feature = "wayland"))]
+    #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
     LayerShell(layer_shell::LayerShellOptions),
 
     /// A window that appears on top of its parent window and blocks interaction with it
@@ -4438,5 +4440,21 @@ mod tests {
     #[test]
     fn test_window_button_layout_parse_all_invalid() {
         assert!(WindowButtonLayout::parse("asdfghjkl").is_err());
+    }
+
+    #[test]
+    fn test_window_button_layout_parse_only_undrawn_gnome_buttons() {
+        for case in ["appmenu:", "menu:spacer", "icon:appmenu"] {
+            let layout = WindowButtonLayout::parse(case).unwrap();
+            assert_eq!(layout.left, [None, None, None], "{case}");
+            assert_eq!(layout.right, [None, None, None], "{case}");
+        }
+    }
+
+    #[test]
+    fn test_window_button_layout_parse_undrawn_left_with_drawn_right() {
+        let layout = WindowButtonLayout::parse("appmenu:close").unwrap();
+        assert_eq!(layout.left, [None, None, None]);
+        assert_eq!(layout.right, [Some(WindowButton::Close), None, None]);
     }
 }

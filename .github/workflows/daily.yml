@@ -22,9 +22,9 @@ jobs:
     with:
       linux: false
       windows: false
-      metal: false
       web: true
       ios: true
+      freebsd: true
     secrets: &secrets
       R2_ACCOUNT_ID: ${{ vars.ENABLE_R2_SCCACHE == 'true' && secrets.R2_ACCOUNT_ID || '' }}
       R2_ACCESS_KEY_ID: ${{ vars.ENABLE_R2_SCCACHE == 'true' && secrets.R2_ACCESS_KEY_ID || '' }}
@@ -40,7 +40,8 @@ jobs:
       macos_intel: true
     secrets: *secrets
 
-  # The macOS jobs above save the macOS caches. These save Linux's and Windows'.
+  # `cargo fetch` downloads every crate in Cargo.lock, so these jobs save the
+  # whole registry. The jobs above would only save the crates they build.
   caches:
     if: github.repository == 'zed-industries/gpui'
     name: Save caches (${{ matrix.os }})
@@ -49,7 +50,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, windows-2022]
+        os: [ubuntu-22.04, windows-2022, macos-15]
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with:

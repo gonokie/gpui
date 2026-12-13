@@ -44,10 +44,10 @@ use objc2_app_kit::{
     NSButton, NSColor, NSDragOperation, NSDraggingContext, NSDraggingImageComponent,
     NSDraggingImageComponentIconKey, NSDraggingItem, NSEventModifierFlags, NSEventType,
     NSPasteboardWriting, NSRequestUserAttentionType, NSScreen, NSTrackingArea,
-    NSTrackingAreaOptions, NSView, NSViewLayerContentsRedrawPolicy, NSVisualEffectBlendingMode,
-    NSVisualEffectMaterial, NSVisualEffectState, NSWindow, NSWindowAnimationBehavior,
-    NSWindowButton, NSWindowCollectionBehavior, NSWindowOcclusionState, NSWindowOrderingMode,
-    NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
+    NSTrackingAreaOptions, NSView, NSViewLayerContentsPlacement, NSViewLayerContentsRedrawPolicy,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSWindow,
+    NSWindowAnimationBehavior, NSWindowButton, NSWindowCollectionBehavior, NSWindowOcclusionState,
+    NSWindowOrderingMode, NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
 };
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{
@@ -1294,10 +1294,28 @@ impl MacWindow {
             native_view,
             setLayerContentsRedrawPolicy: NSViewLayerContentsRedrawPolicy::DuringViewResize
             ];
+            // A frame drawn at a size the window has since left is shown at
+            // the top left rather than stretched to the new size, which shakes
+            // the content while the window is resized. AppKit sets the layer's
+            // contents gravity from this, so setting it on the layer has no effect.
+            let _: () = msg_send![
+            native_view,
+            setLayerContentsPlacement: NSViewLayerContentsPlacement::TopLeft
+            ];
 
             let native_view: *mut AnyObject = msg_send![native_view, autorelease];
             let _: () = msg_send![content_view, addSubview: native_view];
             let _: Bool = msg_send![native_window, makeFirstResponder: native_view];
+
+            // Zoom a window opened maximized before anything orders it front. AppKit
+            // animates `zoom:` only for a visible window.
+            // Position it first, so that it zooms on the right screen and is restored
+            // to the right place.
+            let is_maximized = matches!(window_bounds, WindowBounds::Maximized(_));
+            if is_maximized {
+                let _: () = msg_send![native_window, setFrameTopLeftPoint: window_rect.origin];
+                let _: () = msg_send![native_window, zoom: ptr::null_mut::<AnyObject>()];
+            }
 
             let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
             let main_window: *mut AnyObject = msg_send![app, mainWindow];
@@ -1398,7 +1416,10 @@ impl MacWindow {
             // Although we already specified the position using `initWithContentRect_styleMask_backing_defer_screen_`,
             // the window position might be incorrect if the main screen (the screen that contains the window that has focus)
             //  is different from the primary screen.
-            let _: () = msg_send![native_window, setFrameTopLeftPoint: window_rect.origin];
+            // A maximized window was positioned before it was zoomed.
+            if !is_maximized {
+                let _: () = msg_send![native_window, setFrameTopLeftPoint: window_rect.origin];
+            }
             {
                 let mut window_state = window.0.lock();
                 window_state.move_traffic_light();

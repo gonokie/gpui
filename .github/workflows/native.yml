@@ -9,6 +9,10 @@ on:
       windows: { type: boolean, required: true }
       # Clippy for Intel macOS runs in the daily workflow, not on every change.
       macos_intel: { type: boolean, default: false }
+      # Crate directories whose tests to run, with their dependents (see
+      # .github/scripts/test-packages.sh). Empty tests the whole workspace.
+      # Clippy always checks the whole workspace.
+      test_crates: { type: string, default: '' }
     secrets:
       R2_ACCOUNT_ID:
         required: false
@@ -53,16 +57,39 @@ jobs:
         uses: taiki-e/install-action@a6b2e2dcd845ddd7f509ce4f3ed3d922b80cc5d9
         with:
           tool: nextest
+      - &test_packages
+        name: Select the crates to test
+        shell: bash
+        env:
+          TEST_CRATES: ${{ inputs.test_crates }}
+        run: |
+          read -r -a crates <<< "$TEST_CRATES"
+          packages=$(.github/scripts/test-packages.sh "${crates[@]}")
+          echo "Testing $packages"
+          echo "PACKAGES=$packages" >> "$GITHUB_ENV"
       - &workspace_tests
-        name: Run workspace tests
+        name: Run tests
         # `test-support` doesn't compile in entity leak tracking, so without
         # this, leak assertions outside gpui's own unit tests check nothing.
         # `#[gpui::test]` installs a logger filtered by `RUST_LOG`, and nextest
         # prints a test's captured output only when it fails.
+        #
+        # Like `cargo test`, nextest also builds every example, and sccache
+        # can't cache linking them. Only Linux builds them; Clippy's
+        # `--all-targets` still checks them on macOS and Windows.
         env:
           GPUI_LEAK_DETECTION: '1'
           RUST_LOG: info
-        run: cargo nextest run --locked --workspace --no-fail-fast --no-tests=warn
+        shell: bash
+        run: |
+          read -r -a packages <<< "$PACKAGES"
+          cargo nextest run --locked "${packages[@]}" --no-fail-fast --no-tests=warn ${{ runner.os != 'Linux' && '--lib --bins --tests' || '' }}
+      # nextest doesn't run doctests. They reuse the libraries it just built.
+      - name: Run doctests
+        if: ${{ !cancelled() }}
+        run: |
+          read -r -a packages <<< "$PACKAGES"
+          cargo test --locked "${packages[@]}" --doc --no-fail-fast
       - &cache_stats
         name: Show sccache statistics
         if: always() && env.RUSTC_WRAPPER != ''
@@ -78,6 +105,7 @@ jobs:
       - *checkout
       - *setup
       - *install_nextest
+      - *test_packages
       - *workspace_tests
       - *cache_stats
 
@@ -108,6 +136,15 @@ jobs:
     steps:
       - *checkout
       - *setup
+      # Benchmarks measure GPUI as applications build it, so `bench-support`
+      # must not turn on `test-support`.
+      - name: Check that bench-support doesn't enable test-support
+        run: |
+          feature_tree=$(cargo tree --locked -p gpui_platform --features bench-support -e normal,build,dev,features)
+          if grep -F 'feature "test-support"' <<< "$feature_tree"; then
+            echo 'gpui_platform/bench-support must not enable test-support.' >&2
+            exit 1
+          fi
       - run: cargo clippy --locked --workspace --release --all-targets --all-features -- --deny warnings
       - *cache_stats
 
@@ -136,21 +173,8 @@ jobs:
 
   # Every other build here enables `test-support` (through dev-dependencies or
   # `--all-features`), so only this one sees the crates as applications build
-  # them. It skips pull requests to keep them cheap.
-  linux_check:
-    if: inputs.linux && github.event_name != 'pull_request'
-    name: Check without test-support (Linux)
-    runs-on: ubuntu-22.04
-    timeout-minutes: 60
-    steps:
-      - *checkout
-      - *setup
-      - *linux_deps
-      - &workspace_check
-        name: Check the workspace without dev-dependencies
-        run: cargo check --locked --workspace
-      - *cache_stats
-
+  # them. It skips pull requests to keep them cheap. On Linux, `api_docs` in
+  # run_tests.yml runs the same check, since `cargo doc` builds the same crates.
   macos_check:
     if: inputs.macos && github.event_name != 'pull_request'
     name: Check without test-support (macOS)
@@ -159,7 +183,8 @@ jobs:
     steps: &check_steps
       - *checkout
       - *setup
-      - *workspace_check
+      - name: Check the workspace without dev-dependencies
+        run: cargo check --locked --workspace
       - *cache_stats
 
   windows_check:
@@ -168,36 +193,3 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 60
     steps: *check_steps
-
-  doctests:
-    if: inputs.linux
-    name: Doctests
-    runs-on: ubuntu-22.04
-    timeout-minutes: 60
-    steps:
-      - *checkout
-      - *setup
-      - *linux_deps
-      - name: Run workspace doctests
-        run: cargo test --locked --workspace --doc --no-fail-fast
-      - *cache_stats
-
-  linux_features:
-    if: inputs.linux
-    name: Linux features (${{ matrix.backend }})
-    runs-on: ubuntu-22.04
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        backend: [x11, wayland]
-    steps:
-      - *checkout
-      - *setup
-      - *linux_deps
-      # Checking the whole workspace would unify the two backends via defaults.
-      - name: Check the backend in isolation
-        env:
-          BACKEND: ${{ matrix.backend }}
-        run: cargo check --locked -p gpui_platform --no-default-features --features "$BACKEND"
-      - *cache_stats

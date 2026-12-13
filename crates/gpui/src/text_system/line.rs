@@ -1648,7 +1648,7 @@ mod tests {
             px(16.),
             &[TextRun {
                 len: text.len(),
-                font: font(".ZedMono"),
+                font: font("Lilex"),
                 color: black(),
                 ..TextRun::default()
             }],
@@ -1688,7 +1688,7 @@ mod tests {
             assert_eq!(actual.thickness, expected.thickness);
             assert_eq!(actual.wavy, expected.wavy);
             assert_eq!(actual.order, expected.order);
-            assert_eq!(actual.pad, expected.pad);
+            assert_eq!(actual.wave_thickness, expected.wave_thickness);
         }
     }
 

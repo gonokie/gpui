@@ -16,6 +16,7 @@ members = [
     "crates/gpui_scheduler",
     "crates/gpui_shared_string",
     "crates/gpui_util",
+    "crates/gpui_visual_tests",
     "crates/http_client",
     "crates/refineable",
     "crates/refineable/derive_refineable",
@@ -193,15 +194,12 @@ split-debuginfo = "unpacked"
 debug = "limited"
 
 [profile.dev.package]
-gpui-macros = { opt-level = 3 }
-gpui_derive_refineable = { opt-level = 3 }
 quote = { opt-level = 3 }
 syn = { opt-level = 3 }
 proc-macro2 = { opt-level = 3 }
 taffy = { opt-level = 3 }
 resvg = { opt-level = 3 }
 serde_json = { opt-level = 3 }
-gpui_refineable = { codegen-units = 1 }
 
 [profile.dbg]
 inherits = "dev"

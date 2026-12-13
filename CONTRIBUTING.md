@@ -33,9 +33,11 @@ There are few hard-and-fast rules, but we typically don't merge:
 
 We welcome the use of LLMs for coding, but we hold a high bar for all contributions, and **we expect a human in the loop who genuinely understands the work an LLM produces** on their behalf.
 
-For that reason, we **don't accept contributions from autonomous agents**. Pull requests that appear to violate this may be closed without notice.
+**Agents may work on the code of your pull request.** An agent can open it as a draft and push fixes until CI passes. Mark it ready for review once you have read the result and can answer for it.
 
-**Don't rely on LLMs to write the whole thing for you when communicating with the maintainers** (meaning replies to comments, PR descriptions, and alike). The readers are humans, and we'd like to hear from you, not from a model (we have models at home).
+**Agents may not hold the conversation.** Reviewers are not there to relay messages to your model: don't paste review comments into an LLM and post its answers back. Answer reviewers yourself, and expect to explain why the change looks the way it does. Pull requests whose discussion appears to come from an agent may be closed without notice.
+
+**Don't rely on LLMs to write the whole thing for you when communicating with the maintainers** (meaning replies to comments, PR descriptions, and alike). The readers are humans, and we'd like to hear from you, not from a model (we have models at home). [Writing for maintainers](#writing-for-maintainers) lists the habits that make text read like a chat reply.
 
 If you're a non-native English speaker using an LLM to thoroughly edit or translate your messages to the maintainers, we'd encourage you to **put the machine translation in a quote block and include the original text in your native language after it**.
 
@@ -64,6 +66,29 @@ We squash-merge pull requests, so the PR title becomes the commit subject on `ma
 - **Use `ci:`** for changes to `.github/`, including workflows, actions, and their scripts.
 - **Leave out the prefix when the change is cross-cutting** and has no single focus, such as a rename across many crates, a dependency bump, or root-level tooling. For example: `` Rename `ZED_` environment variables to `GPUI_` ``, `Drop dependency patches and document them as optional`.
 - **After the prefix, write an imperative, sentence-case description with no trailing period.** Put identifiers, types, and commands in backticks: `` gpui: Count app-level action handlers in `Window::is_action_available` ``.
+
+### Writing for maintainers
+
+Docs, PR descriptions, release notes, and replies to reviewers should read like a contributor explaining the change to a colleague who knows GPUI.
+
+- Start with the problem, then what the change does about it. Edge cases and design reasons come after.
+- One idea per sentence. Use active voice and the real names of types, functions, crates, and platforms.
+- State limits plainly: what doesn't work yet, and on which platform.
+
+Some habits make text vague or padded. Prefer the plain form:
+
+| Instead of | Write |
+| --- | --- |
+| an em dash joining two clauses | a full stop, a colon, or parentheses |
+| "seamless", "robust", "powerful", "simply" | what actually happens |
+| "not X, but Y" | Y |
+| a list of three added for rhythm | only the items that matter |
+| a bold label before every bullet | plain bullets, or a table |
+| an "Overview" heading or a closing summary | a heading that names the topic, and an end when the content ends |
+
+Read your text aloud before posting it. If it sounds like marketing copy or a chat reply, rewrite it.
+
+Adapted from [kache's contributing guide](https://github.com/kunobi-ninja/kache/blob/main/.github/CONTRIBUTING.md#writing-docs).
 
 **Opening a PR does not guarantee a merge.** We may decline a change that doesn't fit GPUI's direction or quality standards, even after you've put work into it. Confirming interest early and following this guide give your PR the best chance.
 

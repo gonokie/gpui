@@ -6,9 +6,9 @@ on:
     inputs:
       linux: { type: boolean, required: true }
       windows: { type: boolean, required: true }
-      metal: { type: boolean, required: true }
       web: { type: boolean, required: true }
       ios: { type: boolean, default: false }
+      freebsd: { type: boolean, default: false }
     secrets:
       R2_ACCOUNT_ID:
         required: false
@@ -57,10 +57,55 @@ jobs:
         run: |
           read -r -a packages <<< "$PACKAGES"
           sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers "${packages[@]}"
+      # Checking the whole workspace would unify the two backends via defaults,
+      # and the smoke's example build adds the dev-dependencies' features.
+      - name: Check the backend in isolation
+        env:
+          BACKEND: ${{ matrix.backend }}
+        run: cargo check --locked -p gpui_platform --no-default-features --features "$BACKEND"
       - name: Exercise the window and presentation loop
         env:
           BACKEND: ${{ matrix.backend }}
         run: bash .github/scripts/linux-window-smoke.sh "$BACKEND"
+
+  freebsd:
+    if: inputs.freebsd
+    name: FreeBSD build and windows
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+      # GitHub has no FreeBSD runners, so the build runs in a VM on the Linux
+      # runner. ci-setup configures the host, so the guest applies the CI Cargo
+      # settings itself. Without sccache the job takes about 13 minutes, so
+      # only daily.yml runs it.
+      - uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
+        with:
+          release: '15.1'
+          cpu: 4
+          mem: 12288
+          copyback: false
+          # The snapshot holds the packages and rustup installed by `prepare`.
+          cache-after-prepare: true
+          cache-after-prepare-key-suffix: ${{ hashFiles('rust-toolchain.toml', '.github/workflows/platform.yml') }}
+          prepare: |
+            set -eu
+            pkg install -y bash dbus fontconfig git-lite libX11 libxkbcommon mesa-dri pkgconf rustup-init sway vulkan-loader wayland xorg-vfbserver
+            rustup-init -y --profile minimal --default-toolchain none --no-modify-path
+            "$HOME/.cargo/bin/cargo" --version
+          run: |
+            set -eu
+            export PATH="$HOME/.cargo/bin:$PATH"
+            export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 RUST_BACKTRACE=1
+            cat .cargo/ci-config.toml >> .cargo/config.toml
+            freebsd-version -ku
+            cargo build --locked -p gpui_platform --no-default-features
+            cargo test --locked -p gpui_platform_linux --no-default-features --features x11 --lib
+            bash .github/scripts/linux-window-smoke.sh x11
+            cargo test --locked -p gpui_platform_linux --no-default-features --features wayland --lib
+            bash .github/scripts/linux-window-smoke.sh wayland
 
   windows:
     if: inputs.windows
@@ -94,36 +139,6 @@ jobs:
             if (-not $smoke.HasExited) { $smoke.Kill($true) }
             $smoke.Dispose()
           }
-
-  metal:
-    if: inputs.metal
-    name: Headless Metal atlas uploads
-    runs-on: macos-15
-    timeout-minutes: 45
-    env:
-      BENCH_MEASUREMENT: wall-time
-    steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/ci-setup
-        with: *cache
-      - name: Build the Metal benchmark
-        shell: bash
-        run: |
-          if ! xcrun --sdk macosx metal --version; then
-            xcodebuild -downloadComponent MetalToolchain
-            xcrun --sdk macosx metal --version
-          fi
-          feature_tree=$(cargo tree --locked -p gpui_platform --features bench-support -e normal,build,dev,features)
-          if grep -F 'feature "test-support"' <<< "$feature_tree"; then
-            echo 'The Metal smoke must not enable test-support.' >&2
-            exit 1
-          fi
-          cargo bench --locked -p gpui_platform --features bench-support --bench atlas_upload --no-run
-      - name: Exercise atlas uploads and validate pixels
-        timeout-minutes: 5
-        run: cargo bench --locked -p gpui_platform --features bench-support --bench atlas_upload -- --test
 
   wasm:
     if: inputs.web

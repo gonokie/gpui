@@ -88,6 +88,10 @@ and `docs/`. For what we merge, read [CONTRIBUTING.md](CONTRIBUTING.md).
 - When fixing a bug, write the regression test first and confirm it fails, then
   make the fix and confirm the test passes. Drive the real event sequence rather
   than calling the fixed function directly.
+- A new test that passes has not yet shown that it checks anything. Break the
+  code it covers by hand (invert a condition, drop a call, return early), watch
+  the test fail, then revert. If it still passes, it is not exercising the
+  branch you meant it to.
 - In GPUI tests that drive `run_until_parked()`, use
   `cx.background_executor().timer(duration)` rather than `async_io::Timer::after` or `smol::Timer::after`.
   The test dispatcher needs to see the timer to advance the task.
