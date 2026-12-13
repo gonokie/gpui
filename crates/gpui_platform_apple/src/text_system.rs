@@ -60,7 +60,7 @@ use {
     std::sync::OnceLock,
 };
 
-use crate::open_type::{AddedFace, apply_features_and_fallbacks};
+use crate::open_type::{AddedFace, apply_features_and_fallbacks, copy_at_weight};
 
 #[allow(non_upper_case_globals)]
 const kCGImageAlphaOnly: u32 = 7;
@@ -147,6 +147,8 @@ struct AppleTextSystemState {
     font_selections: FxHashMap<Font, FontId>,
     font_ids_by_postscript_name: FxHashMap<String, FontId>,
     font_ids_by_font_key: FxHashMap<FontKey, SmallVec<[FontId; 4]>>,
+    /// Fonts loaded from data the app added, rather than installed.
+    added_font_ids: FxHashSet<FontId>,
     face_info: Vec<FontFaceInfo>,
     tab_paragraph_styles: FxHashMap<(FontId, Pixels), TabParagraphStyle>,
     /// CoreText rebuilds its glyph advance cache for every new `CTFont`, so `layout_line`
@@ -169,6 +171,7 @@ impl AppleTextSystem {
             font_selections: FxHashMap::default(),
             font_ids_by_postscript_name: FxHashMap::default(),
             font_ids_by_font_key: FxHashMap::default(),
+            added_font_ids: FxHashSet::default(),
             face_info: Vec::new(),
             tab_paragraph_styles: FxHashMap::default(),
             sized_fonts: FxHashMap::default(),
@@ -257,6 +260,7 @@ impl PlatformTextSystem for AppleTextSystem {
             )?;
 
             let font_id = candidates[ix];
+            let font_id = lock.font_at_weight(font_id, font.weight);
             lock.font_selections.insert(font.clone(), font_id);
             Ok(font_id)
         }
@@ -370,10 +374,10 @@ impl AppleTextSystemState {
 
         let mut font_ids = SmallVec::new();
         let mut postscript_names_seen = FxHashSet::default();
-        let family = self
-            .memory_source
-            .select_family_by_name(name)
-            .or_else(|_| self.system_source.select_family_by_name(name))?;
+        let (family, added) = match self.memory_source.select_family_by_name(name) {
+            Ok(family) => (family, true),
+            Err(_) => (self.system_source.select_family_by_name(name)?, false),
+        };
         for font in family.fonts() {
             let mut font = font.load()?;
 
@@ -454,12 +458,43 @@ impl AppleTextSystemState {
             }
             let font_id = FontId(self.fonts.len());
             font_ids.push(font_id);
+            if added {
+                self.added_font_ids.insert(font_id);
+            }
             self.font_ids_by_postscript_name
                 .insert(postscript_name, font_id);
             self.face_info.push(font_face_info(&font));
             self.fonts.push(font);
         }
         Ok(font_ids)
+    }
+
+    /// `font_id`, or a copy of it drawn at `weight` when it's a variable font the app added, with a
+    /// weight axis that isn't at that weight already.
+    ///
+    /// The weight is taken as a coordinate on the axis, which OpenType puts on the CSS scale. Apple's
+    /// system fonts don't follow it, SF's Ultralight is at 31 and its Black at 1000, so installed
+    /// fonts keep their named instances.
+    fn font_at_weight(&mut self, font_id: FontId, weight: FontWeight) -> FontId {
+        if !self.added_font_ids.contains(&font_id) {
+            return font_id;
+        }
+        let Some(font) = copy_at_weight(&self.fonts[font_id.0], weight.0) else {
+            return font_id;
+        };
+        let font_id = FontId(self.fonts.len());
+        // Core Text names the copy after its variation, so runs it shapes in the copy map back to
+        // this ID rather than to a new one.
+        if let Some(postscript_name) = font
+            .native_font()
+            .get_string_by_name_key(CTFontNameSpecifier::PostScript)
+        {
+            self.font_ids_by_postscript_name
+                .insert(postscript_name, font_id);
+        }
+        self.face_info.push(font_face_info(&font));
+        self.fonts.push(font);
+        font_id
     }
 
     fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> {

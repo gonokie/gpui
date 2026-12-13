@@ -86,6 +86,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Fixed
 
+- gpui_platform_apple: A variable font added with `add_fonts` is drawn at the requested weight on its `wght` axis, as on Linux and the web, instead of at its closest named instance. Installed fonts still draw their named instances.
 - gpui_platform_apple: Adding, loading or falling back to a font without a full name or PostScript name no longer panics. A face without a family or PostScript name is skipped with a warning. ([#468](https://github.com/zed-industries/gpui/pull/468))
 - gpui_renderer_wgpu: Shape characters with a listed fallback font that has no Latin glyphs, such as a Noto Arabic, Hebrew or Devanagari font, on Linux and the web. Such fonts were left out of the fallback list, so their characters went to whatever font cosmic-text picked, or to a later fallback font that covers them. ([#471](https://github.com/zed-industries/gpui/pull/471))
 - gpui_renderer_wgpu: Load and fall back to fonts whose only Unicode `cmap` subtable is format 13, such as last-resort fonts that draw every character with one glyph, on Linux and the web. Such a font was skipped as having no glyph for `m`, and characters it covered went to a system font. ([#469](https://github.com/zed-industries/gpui/pull/469))
