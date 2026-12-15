@@ -14,7 +14,7 @@ use anyhow::{Context as _, Result, anyhow};
 use futures::channel::oneshot::Receiver;
 use gpui_util::{ResultExt, get_powershell, new_std_command};
 use itertools::Itertools;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use smallvec::SmallVec;
 use windows::{
     UI::ViewManagement::UISettings,
@@ -34,7 +34,7 @@ use windows::{
     core::*,
 };
 
-use crate::graphics::{GraphicsSession, WINDOWING_REQUIRES_D3D11};
+use crate::graphics::{GraphicsSession, WINDOWING_REQUIRES_D3D11, WindowGraphics};
 use crate::*;
 use gpui::*;
 use windows::Win32::Graphics::Gdi::{RDW_INVALIDATE, RedrawWindow};
@@ -79,7 +79,10 @@ pub struct WindowsPlatform {
 
 pub(crate) struct WindowsPlatformInner {
     state: WindowsPlatformState,
+    clipboard_image_preferences: RefCell<Option<ClipboardImagePreferences>>,
     raw_window_handles: std::sync::Weak<RwLock<SmallVec<[TrackedWindow; 4]>>>,
+    shutting_down: Cell<bool>,
+    closing_windows: RefCell<Vec<Task<()>>>,
     // The below members will never change throughout the entire lifecycle of the app.
     validation_number: usize,
     main_receiver: PriorityQueueReceiver<RunnableVariant>,
@@ -89,16 +92,13 @@ pub(crate) struct WindowsPlatformInner {
 
 pub(crate) struct WindowsPlatformState {
     callbacks: PlatformCallbacks,
-    menus: RefCell<Vec<OwnedMenu>>,
     jump_list: RefCell<JumpList>,
-    // NOTE: standard cursor handles don't need to close.
-    pub(crate) current_cursor: Cell<Option<HCURSOR>>,
-    /// Shared with each window so `WM_SETCURSOR` can read it directly.
-    pub(crate) cursor_visible: Arc<AtomicBool>,
+    current_cursor: Cell<(CursorStyle, HCURSOR)>,
+    cursor_visible: Cell<bool>,
     /// Shared with each window to coordinate draws across windows on the UI
     /// thread; see [`DrawCoordinator`].
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
-    graphics: RefCell<Option<GraphicsSession>>,
+    graphics: RefCell<Option<WindowGraphics>>,
     low_power_mode_enabled: Cell<bool>,
 }
 
@@ -108,8 +108,6 @@ struct PlatformCallbacks {
     quit: Cell<Option<Box<dyn FnMut() -> bool>>>,
     reopen: Cell<Option<Box<dyn FnMut()>>>,
     app_menu_action: Cell<Option<Box<dyn FnMut(&dyn Action)>>>,
-    will_open_app_menu: Cell<Option<Box<dyn FnMut()>>>,
-    validate_app_menu_command: Cell<Option<Box<dyn FnMut(&dyn Action) -> bool>>>,
     keyboard_layout_change: Cell<Option<Box<dyn FnMut()>>>,
     system_sleep: Cell<Option<Box<dyn FnMut()>>>,
     system_wake: Cell<Option<Box<dyn FnMut()>>>,
@@ -118,21 +116,19 @@ struct PlatformCallbacks {
 }
 
 impl WindowsPlatformState {
-    fn new() -> Self {
+    fn new() -> Result<Self> {
         let callbacks = PlatformCallbacks::default();
         let jump_list = JumpList::new();
-        let current_cursor = load_cursor(CursorStyle::Arrow);
 
-        Self {
+        Ok(Self {
             callbacks,
             jump_list: RefCell::new(jump_list),
-            current_cursor: Cell::new(current_cursor),
-            cursor_visible: Arc::new(AtomicBool::new(true)),
+            current_cursor: Cell::new((CursorStyle::Arrow, load_cursor(CursorStyle::Arrow)?)),
+            cursor_visible: Cell::new(true),
             draw_coordinator: Rc::new(DrawCoordinator::new()),
             graphics: RefCell::new(None),
             low_power_mode_enabled: Cell::new(false),
-            menus: RefCell::new(Vec::new()),
-        }
+        })
     }
 }
 
@@ -187,6 +183,23 @@ impl WindowsPlatform {
             headless || cfg!(feature = "d3d11"),
             WINDOWING_REQUIRES_D3D11
         );
+        Self::create(headless)
+    }
+
+    /// Runs the native message loop for hidden test windows without a GPU or vsync.
+    #[cfg(test)]
+    pub(crate) fn for_window_tests() -> Result<Self> {
+        let platform = Self::create(false)?;
+        platform
+            .inner
+            .state
+            .graphics
+            .replace(Some(WindowGraphics::Unrendered));
+        Ok(platform)
+    }
+
+    fn create(headless: bool) -> Result<Self> {
+        keep_winrt_factories_loaded()?;
         unsafe {
             OleInitialize(None).context("unable to initialize Windows OLE")?;
         }
@@ -292,16 +305,6 @@ impl WindowsPlatform {
         self.inner.window_from_hwnd(hwnd)
     }
 
-    #[inline]
-    fn post_message(&self, message: u32, wparam: WPARAM, lparam: LPARAM) {
-        self.raw_window_handles
-            .read()
-            .iter()
-            .for_each(|handle| unsafe {
-                PostMessageW(Some(handle.as_raw()), message, wparam, lparam).log_err();
-            });
-    }
-
     fn generate_creation_info(&self) -> Result<WindowCreationInfo> {
         let graphics = self
             .inner
@@ -313,8 +316,6 @@ impl WindowsPlatform {
         Ok(WindowCreationInfo {
             icon: self.icon,
             executor: self.foreground_executor.clone(),
-            current_cursor: self.inner.state.current_cursor.get(),
-            cursor_visible: self.inner.state.cursor_visible.clone(),
             drop_target_helper: self
                 .drop_target_helper
                 .clone()
@@ -404,6 +405,13 @@ impl WindowsPlatform {
     /// Panics if graphics can't be initialized, since the app can't start. Starts headless if this
     /// process can't show windows, for example when started over SSH.
     fn connect_initially(&self) {
+        #[cfg(test)]
+        if matches!(
+            *self.inner.state.graphics.borrow(),
+            Some(WindowGraphics::Unrendered)
+        ) {
+            return;
+        }
         let request = self
             .initial_windowing
             .borrow_mut()
@@ -445,7 +453,7 @@ impl WindowsPlatform {
                 );
             }
         });
-        *self.inner.state.graphics.borrow_mut() = Some(graphics);
+        *self.inner.state.graphics.borrow_mut() = Some(WindowGraphics::D3D11(graphics));
         self.begin_vsync_thread(device_monitor);
         Ok(())
     }
@@ -577,22 +585,12 @@ impl Platform for WindowsPlatform {
         )
     }
 
-    fn keyboard_mapper(&self) -> Rc<dyn PlatformKeyboardMapper> {
-        Rc::new(WindowsKeyboardMapper::new())
-    }
-
     fn on_keyboard_layout_change(&self, callback: Box<dyn FnMut()>) {
         self.inner
             .state
             .callbacks
             .keyboard_layout_change
             .set(Some(callback));
-    }
-
-    fn on_thermal_state_change(&self, _callback: Box<dyn FnMut()>) {}
-
-    fn thermal_state(&self) -> ThermalState {
-        ThermalState::Nominal
     }
 
     fn prevent_idle_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>> {
@@ -603,30 +601,20 @@ impl Platform for WindowsPlatform {
     }
 
     fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>) {
+        self.inner.shutting_down.set(false);
         if !self.headless {
             self.connect_initially();
         }
         on_finish_launching();
 
-        let mut msg = MSG::default();
-        unsafe {
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                if !self.inner.translate_accelerator(&msg) {
-                    _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
-            }
-        }
-
-        self.inner.with_callback(
-            |callbacks| &callbacks.quit,
-            |callback| {
-                callback();
-            },
-        );
+        while self.inner.dispatch_next_message() {}
+        self.inner.shutdown();
     }
 
     fn quit(&self) {
+        if self.inner.shutting_down.get() {
+            return;
+        }
         self.foreground_executor()
             .spawn(async { unsafe { PostQuitMessage(0) } })
             .detach();
@@ -725,16 +713,6 @@ impl Platform for WindowsPlatform {
 
     fn hide(&self) {}
 
-    // todo(windows)
-    fn hide_other_apps(&self) {
-        unimplemented!()
-    }
-
-    // todo(windows)
-    fn unhide_other_apps(&self) {
-        unimplemented!()
-    }
-
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
         WindowsDisplay::displays()
     }
@@ -762,6 +740,7 @@ impl Platform for WindowsPlatform {
         handle: AnyWindowHandle,
         options: WindowParams,
     ) -> Result<Box<dyn PlatformWindow>> {
+        anyhow::ensure!(!self.inner.shutting_down.get(), "app is quitting");
         let window = WindowsWindow::new(handle, options, self.generate_creation_info()?)?;
         let handle = window.get_raw_handle();
         self.raw_window_handles.write().push(TrackedWindow {
@@ -823,11 +802,6 @@ impl Platform for WindowsPlatform {
         crate::dialog::show_dialog(owner, &self.foreground_executor, move |window| {
             file_save_dialog(directory, suggested_name, Some(window))
         })
-    }
-
-    fn can_select_mixed_files_and_dirs(&self) -> bool {
-        // The FOS_PICKFOLDERS flag toggles between "only files" and "only folders".
-        false
     }
 
     fn reveal_path(&self, path: &Path) {
@@ -956,14 +930,6 @@ impl Platform for WindowsPlatform {
             .on_response(&self.foreground_executor, callback);
     }
 
-    fn set_menus(&self, menus: Vec<Menu>, _keymap: &Keymap) {
-        *self.inner.state.menus.borrow_mut() = menus.into_iter().map(|menu| menu.owned()).collect();
-    }
-
-    fn get_menus(&self) -> Option<Vec<OwnedMenu>> {
-        Some(self.inner.state.menus.borrow().clone())
-    }
-
     fn set_dock_menu(&self, menus: Vec<MenuItem>, _keymap: &Keymap) {
         self.set_dock_menus(menus);
     }
@@ -973,22 +939,6 @@ impl Platform for WindowsPlatform {
             .state
             .callbacks
             .app_menu_action
-            .set(Some(callback));
-    }
-
-    fn on_will_open_app_menu(&self, callback: Box<dyn FnMut()>) {
-        self.inner
-            .state
-            .callbacks
-            .will_open_app_menu
-            .set(Some(callback));
-    }
-
-    fn on_validate_app_menu_command(&self, callback: Box<dyn FnMut(&dyn Action) -> bool>) {
-        self.inner
-            .state
-            .callbacks
-            .validate_app_menu_command
             .set(Some(callback));
     }
 
@@ -1002,40 +952,38 @@ impl Platform for WindowsPlatform {
     }
 
     fn set_cursor_style(&self, style: CursorStyle) {
-        let hcursor = load_cursor(style);
-        if self.inner.state.current_cursor.get().map(|c| c.0) != hcursor.map(|c| c.0) {
-            self.post_message(
+        let state = &self.inner.state;
+        let (previous_style, previous_handle) = state.current_cursor.get();
+        if style == previous_style {
+            return;
+        }
+        let Some(handle) = load_cursor(style).log_err() else {
+            return;
+        };
+        state.current_cursor.set((style, handle));
+        if handle == previous_handle || !state.cursor_visible.get() {
+            return;
+        }
+        // SAFETY: Only the platform token crosses the queue. Dispatch reads the latest style.
+        unsafe {
+            PostMessageW(
+                Some(self.handle),
                 WM_GPUI_CURSOR_STYLE_CHANGED,
                 WPARAM(self.inner.validation_number),
-                LPARAM(hcursor.map_or(0, |c| c.0 as isize)),
-            );
-            self.inner.state.current_cursor.set(hcursor);
+                LPARAM(0),
+            )
+            .log_err();
         }
     }
 
     fn hide_cursor_until_mouse_moves(&self) {
-        if !self
-            .inner
-            .state
-            .cursor_visible
-            .swap(false, Ordering::Relaxed)
-        {
-            return;
-        }
-
-        for handle in self.raw_window_handles.read().iter() {
-            let Some(window) = window_from_hwnd(handle.as_raw()) else {
-                continue;
-            };
-            if window.state.hovered.get() {
-                unsafe { SetCursor(None) };
-                break;
-            }
+        if self.inner.state.cursor_visible.replace(false) {
+            self.inner.refresh_cursor();
         }
     }
 
     fn is_cursor_visible(&self) -> bool {
-        self.inner.state.cursor_visible.load(Ordering::Relaxed)
+        self.inner.state.cursor_visible.get()
     }
 
     fn should_auto_hide_scrollbars(&self) -> bool {
@@ -1047,7 +995,13 @@ impl Platform for WindowsPlatform {
     }
 
     fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        read_from_clipboard()
+        self.inner.read_from_clipboard()
+    }
+
+    fn set_clipboard_image_preferences(&self, preferences: ClipboardImagePreferences) {
+        self.inner
+            .clipboard_image_preferences
+            .replace(Some(preferences));
     }
 
     fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>> {
@@ -1172,14 +1126,21 @@ impl Platform for WindowsPlatform {
 }
 
 impl WindowsPlatformInner {
+    pub(crate) fn read_from_clipboard(&self) -> Option<ClipboardItem> {
+        let preferences = self.clipboard_image_preferences.borrow().clone();
+        read_from_clipboard(preferences.as_ref())
+    }
+
     fn new(
         context: &mut PlatformWindowCreateContext,
         dispatcher: Arc<WindowsDispatcher>,
     ) -> Result<Rc<Self>> {
-        let state = WindowsPlatformState::new();
         Ok(Rc::new(Self {
-            state,
+            state: WindowsPlatformState::new()?,
+            clipboard_image_preferences: RefCell::default(),
             raw_window_handles: context.raw_window_handles.clone(),
+            shutting_down: Cell::new(false),
+            closing_windows: RefCell::default(),
             foreground_executor: ForegroundExecutor::new(dispatcher.clone()),
             dispatcher,
             validation_number: context.validation_number,
@@ -1197,6 +1158,40 @@ impl WindowsPlatformInner {
             .iter()
             .find(|window| window.as_raw() == hwnd)
             .and_then(|window| window_from_hwnd(window.as_raw()))
+    }
+
+    pub(crate) fn cursor_handle(&self) -> Option<HCURSOR> {
+        let (_, handle) = self.state.current_cursor.get();
+        self.state.cursor_visible.get().then_some(handle)
+    }
+
+    /// Returns whether the cursor was hidden before this call.
+    pub(crate) fn restore_cursor_visibility(&self) -> bool {
+        !self.state.cursor_visible.replace(true)
+    }
+
+    fn refresh_cursor(&self) {
+        // SAFETY: GetCapture queries the calling UI thread.
+        let capture = unsafe { GetCapture() };
+        let owner = if capture.is_invalid() {
+            let mut point = POINT::default();
+            // SAFETY: `point` outlives the write and WindowFromPoint takes it by value.
+            unsafe {
+                if GetCursorPos(&mut point).is_err() {
+                    return;
+                }
+                WindowFromPoint(point)
+            }
+        } else {
+            capture
+        };
+        let Some(window) = self.window_from_hwnd(owner) else {
+            return;
+        };
+        if capture.is_invalid() && !window.state.hovered.get() {
+            return;
+        }
+        window.apply_cursor(self.cursor_handle());
     }
 
     fn translate_accelerator(&self, msg: &MSG) -> bool {
@@ -1229,7 +1224,8 @@ impl WindowsPlatformInner {
         lparam: LPARAM,
     ) -> LRESULT {
         let handled = match msg {
-            WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD
+            WM_GPUI_CURSOR_STYLE_CHANGED
+            | WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD
             | WM_GPUI_DOCK_MENU_ACTION
             | WM_GPUI_KEYBOARD_LAYOUT_CHANGED => self.handle_gpui_events(msg, wparam, lparam),
             #[cfg(feature = "d3d11")]
@@ -1258,6 +1254,10 @@ impl WindowsPlatformInner {
             #[cfg(feature = "d3d11")]
             WM_GPUI_FORCE_UPDATE_WINDOW => {
                 self.broadcast_recovery_message(message, lparam);
+                Some(0)
+            }
+            WM_GPUI_CURSOR_STYLE_CHANGED => {
+                self.refresh_cursor();
                 Some(0)
             }
             WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD => self.run_foreground_task(),
@@ -1300,6 +1300,50 @@ impl WindowsPlatformInner {
         // we may get to gracefully shut down the app before we're terminated by the OS.
         unsafe { PostQuitMessage(0) };
         Some(0)
+    }
+
+    fn dispatch_next_message(&self) -> bool {
+        let mut msg = MSG::default();
+        // SAFETY: msg is writable and messages are dispatched on the receiving thread.
+        unsafe {
+            if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                return false;
+            }
+            if !self.translate_accelerator(&msg) {
+                _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        true
+    }
+
+    fn shutdown(&self) {
+        self.shutting_down.set(true);
+        self.with_callback(
+            |callbacks| &callbacks.quit,
+            |callback| {
+                callback();
+            },
+        );
+
+        // A native dialog can synchronously message its owner while cancelling.
+        // Keep servicing those messages until the foreground tasks destroy their HWNDs.
+        loop {
+            let Some(task) = self.closing_windows.borrow_mut().pop() else {
+                return;
+            };
+            while !task.is_ready() {
+                self.dispatch_next_message();
+            }
+        }
+    }
+
+    pub(crate) fn track_window_destruction(&self, destruction: Task<()>) {
+        let mut closing = self.closing_windows.borrow_mut();
+        if !self.shutting_down.get() {
+            closing.retain(|task| !task.is_ready());
+        }
+        closing.push(destruction);
     }
 
     pub(crate) fn unregister_window(&self, hwnd: HWND) {
@@ -1431,16 +1475,15 @@ impl WindowsPlatformInner {
     fn handle_device_lost(&self, lparam: LPARAM) -> Option<isize> {
         let graphics = unsafe { (lparam.0 as *const GraphicsSession).as_ref()? };
         // A detached monitor can finish recovery after a new session has started.
-        if !self
-            .state
-            .graphics
-            .borrow()
-            .as_ref()
-            .is_some_and(|active| active.same_session(graphics))
-        {
+        if !matches!(
+            self.state.graphics.borrow().as_ref(),
+            Some(WindowGraphics::D3D11(active)) if active.same_session(graphics)
+        ) {
             return Some(0);
         }
-        self.state.graphics.replace(Some(graphics.clone()));
+        self.state
+            .graphics
+            .replace(Some(WindowGraphics::D3D11(graphics.clone())));
         self.broadcast_recovery_message(WM_GPUI_GPU_DEVICE_LOST, lparam);
         Some(0)
     }
@@ -1516,15 +1559,13 @@ impl Drop for WindowsPlatform {
 pub(crate) struct WindowCreationInfo {
     pub(crate) icon: HICON,
     pub(crate) executor: ForegroundExecutor,
-    pub(crate) current_cursor: Option<HCURSOR>,
-    pub(crate) cursor_visible: Arc<AtomicBool>,
     pub(crate) drop_target_helper: IDropTargetHelper,
     pub(crate) validation_number: usize,
     pub(crate) main_receiver: PriorityQueueReceiver<RunnableVariant>,
     pub(crate) platform_window_handle: HWND,
     pub(crate) platform: Weak<WindowsPlatformInner>,
     pub(crate) windows_build_number: u32,
-    pub(crate) graphics: GraphicsSession,
+    pub(crate) graphics: WindowGraphics,
     /// Shared with [`WindowsPlatformState::draw_coordinator`] and every other window.
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
 }
@@ -1737,6 +1778,26 @@ fn load_icon() -> Result<HICON> {
     Ok(HICON(handle.0))
 }
 
+/// `windows-core` caches agile WinRT factories for the process lifetime but
+/// doesn't keep COM alive if OLE is already initialized on first activation.
+/// Without a persistent MTA, the last `OleUninitialize` can unload the DLL
+/// behind a cached factory. Establish the MTA before allowing any activation:
+/// pinning it later cannot repair a stale pointer.
+/// See https://github.com/microsoft/windows-rs/issues/1169.
+fn keep_winrt_factories_loaded() -> Result<()> {
+    static PINNED: Mutex<bool> = Mutex::new(false);
+
+    let mut pinned = PINNED.lock();
+    if !*pinned {
+        // SAFETY: This runs during platform startup, outside DllMain and process
+        // shutdown. We intentionally never decrement the MTA usage count so it
+        // outlives every platform, just like the cached factories.
+        unsafe { CoIncrementMTAUsage() }.context("unable to keep WinRT factories loaded")?;
+        *pinned = true;
+    }
+    Ok(())
+}
+
 #[inline]
 fn should_auto_hide_scrollbars() -> Result<bool> {
     let ui_settings = UISettings::new()?;
@@ -1896,7 +1957,7 @@ mod tests {
     use std::ffi::{OsStr, OsString};
 
     use crate::clipboard::read_raw_clipboard_text;
-    use crate::{read_from_clipboard, write_to_clipboard};
+    use crate::write_to_clipboard;
     use gpui::ClipboardItem;
     use windows::Win32::Security::Credentials::{
         CRED_PERSIST_SESSION, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW,
@@ -1906,55 +1967,231 @@ mod tests {
 
     use super::{encode_restart_arguments, username_and_password};
 
-    #[cfg(not(feature = "d3d11"))]
     #[test]
-    fn test_platform_runs_headless_without_d3d11() -> anyhow::Result<()> {
+    fn quitting_with_an_open_window_releases_it() -> anyhow::Result<()> {
         use std::{cell::RefCell, rc::Rc};
 
         use anyhow::Context as _;
-        use gpui::{
-            AppContext, Application, Empty, GraphicalEnvironment, WindowOptions, WindowingRequest,
+        use gpui::{AppContext, Application, Empty, WindowOptions};
+        use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+
+        use super::{WindowsPlatform, window_from_hwnd};
+
+        enum QuitScenario {
+            OpenWindow,
+            ClosingWindowWithDialog,
+        }
+
+        for scenario in [
+            QuitScenario::OpenWindow,
+            QuitScenario::ClosingWindowWithDialog,
+        ] {
+            let platform = Rc::new(WindowsPlatform::for_window_tests()?);
+            let weak_platform = Rc::downgrade(&platform);
+            let outcome = Rc::new(RefCell::new(None));
+            Application::with_platform(platform.clone()).run({
+                let outcome = outcome.clone();
+                move |cx| {
+                    let options = WindowOptions {
+                        show: false,
+                        ..Default::default()
+                    };
+                    let window = cx.open_window(options, |_, cx| cx.new(|_| Empty));
+                    cx.spawn(async move |cx| {
+                        let result: anyhow::Result<_> = async {
+                            let handle = window.await?;
+                            let hwnd = platform
+                                .raw_window_handles
+                                .read()
+                                .first()
+                                .context("no registered window")?
+                                .as_raw();
+                            let inner = window_from_hwnd(hwnd).context("missing native window")?;
+                            let dialog = match scenario {
+                                QuitScenario::OpenWindow => None,
+                                QuitScenario::ClosingWindowWithDialog => {
+                                    let dialog =
+                                        hold_dialog_until_quit(inner.dialog_owner.clone(), cx)
+                                            .await?;
+                                    handle.update(cx, |_, window, _| window.remove_window())?;
+                                    Some(dialog)
+                                }
+                            };
+                            Ok((hwnd, Rc::downgrade(&inner), dialog))
+                        }
+                        .await;
+                        *outcome.borrow_mut() = Some(result);
+                        cx.update(|cx| cx.quit());
+                    })
+                    .detach();
+                }
+            });
+
+            let (hwnd, window, dialog) = outcome.take().context("launch task did not run")??;
+            assert!(
+                weak_platform.upgrade().is_none(),
+                "platform retained after quit"
+            );
+            assert!(window.upgrade().is_none(), "window retained after quit");
+            // SAFETY: IsWindow checks the handle without dereferencing it.
+            assert!(
+                !unsafe { IsWindow(Some(hwnd)) }.as_bool(),
+                "native window retained after quit"
+            );
+            if let Some(mut dialog) = dialog {
+                assert!(dialog.try_recv()?.is_some(), "dialog did not finish");
+            }
+        }
+        Ok(())
+    }
+
+    async fn hold_dialog_until_quit(
+        owner: std::rc::Rc<crate::dialog::DialogOwner>,
+        cx: &mut gpui::AsyncApp,
+    ) -> anyhow::Result<futures::channel::oneshot::Receiver<anyhow::Result<()>>> {
+        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_NULL};
+
+        let (started, active) = futures::channel::oneshot::channel();
+        let (finish, quitting) = std::sync::mpsc::channel();
+        let dialog =
+            crate::dialog::show_dialog(Some(owner), cx.foreground_executor(), move |hwnd| {
+                started.send(()).unwrap();
+                quitting.recv()?;
+                // SAFETY: the dialog holds its owner alive. Like a modal loop, it needs
+                // the foreground thread to service a synchronous message before returning.
+                unsafe { SendMessageW(hwnd, WM_NULL, None, None) };
+                Ok(())
+            });
+        active.await?;
+        cx.update(|cx| {
+            cx.on_app_quit(move |_| {
+                finish.send(()).unwrap();
+                async {}
+            })
+            .detach();
+        });
+        Ok(dialog)
+    }
+
+    /// A window activated while its accessibility adapter is in use, as when a screen reader
+    /// asks for the tree just as the window comes up, still tells the adapter, so the screen
+    /// reader finds the focused element.
+    #[test]
+    fn test_activation_reaches_a_busy_accessibility_adapter() -> anyhow::Result<()> {
+        use std::{cell::RefCell, rc::Rc};
+
+        use anyhow::Context as _;
+        use gpui::{Application, Empty, WindowOptions, prelude::*};
+        use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+        use windows::Win32::{
+            Foundation::{HWND, LPARAM, WPARAM},
+            System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance},
+            System::Variant::VARIANT,
+            UI::{
+                Accessibility::{
+                    CUIAutomation, IUIAutomation, TreeScope_Subtree, UIA_HasKeyboardFocusPropertyId,
+                },
+                WindowsAndMessaging::{
+                    PostQuitMessage, SendMessageW, WA_ACTIVE, WA_INACTIVE, WM_ACTIVATE,
+                },
+            },
         };
-        use windows::Win32::UI::WindowsAndMessaging::PostQuitMessage;
 
-        use super::{WINDOWING_REQUIRES_D3D11, WindowsPlatform};
+        use super::WindowsPlatform;
+        use crate::util::ComApartment;
 
-        let error = WindowsPlatform::new(false)
-            .err()
-            .context("non-headless construction should fail without d3d11")?;
-        assert_eq!(error.to_string(), WINDOWING_REQUIRES_D3D11);
-        let platform = Rc::new(WindowsPlatform::new(true)?);
-        let environment = GraphicalEnvironment::detect();
+        /// Whether a UI Automation client, asking from another thread as screen readers do,
+        /// finds any element in the window with the keyboard focus.
+        fn screen_reader_finds_focus(hwnd: isize) -> anyhow::Result<bool> {
+            let _com = ComApartment::new(COINIT_MULTITHREADED)?;
+            // SAFETY: COM is initialized on this thread, and the window stays open while the
+            // UI thread waits for this thread's answer.
+            unsafe {
+                let automation: IUIAutomation =
+                    CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+                let window = automation.ElementFromHandle(HWND(hwnd as _))?;
+                let has_focus = automation.CreatePropertyCondition(
+                    UIA_HasKeyboardFocusPropertyId,
+                    &VARIANT::from(true),
+                )?;
+                Ok(window.FindAll(TreeScope_Subtree, &has_focus)?.Length()? > 0)
+            }
+        }
+
+        let platform = Rc::new(WindowsPlatform::for_window_tests()?);
         let outcome = Rc::new(RefCell::new(None));
         Application::with_platform(platform).run({
             let outcome = outcome.clone();
             move |cx| {
-                let headless = cx.graphical_environment().is_none();
-                let windowing = cx.request_windowing(WindowingRequest::Windowed(environment));
-                let window = cx.open_window(WindowOptions::default(), |_, cx| cx.new(|_| Empty));
-                cx.foreground_executor()
-                    .spawn(async move {
-                        let windowing = windowing.await;
-                        let window = window.await;
-                        *outcome.borrow_mut() = Some((headless, windowing, window));
-                        unsafe { PostQuitMessage(0) };
-                    })
-                    .detach();
+                // Keep the window hidden so only the test sends WM_ACTIVATE.
+                let options = WindowOptions {
+                    show: false,
+                    focus: false,
+                    ..Default::default()
+                };
+                let window = cx.open_window(options, |_, cx| cx.new(|_| Empty));
+                cx.spawn(async move |cx| {
+                    let window = window.await;
+                    let result = async {
+                        let window = window
+                            .as_ref()
+                            .map_err(|error| anyhow::anyhow!("{error}"))?;
+                        let hwnd = window.update(cx, |_, window, _| {
+                            match window.window_handle().map(|handle| handle.as_raw()) {
+                                Ok(RawWindowHandle::Win32(handle)) => Some(handle.hwnd.get()),
+                                _ => None,
+                            }
+                        })?;
+                        let hwnd = hwnd.context("window has no HWND")?;
+                        let inner = crate::window::window_from_hwnd(HWND(hwnd as _))
+                            .context("no window state for the HWND")?;
+                        let activate = |state: u32| {
+                            // SAFETY: `hwnd` is the window just opened, which is still open.
+                            unsafe {
+                                SendMessageW(
+                                    HWND(hwnd as _),
+                                    WM_ACTIVATE,
+                                    Some(WPARAM(state as usize)),
+                                    Some(LPARAM(0)),
+                                )
+                            };
+                        };
+                        {
+                            // Let the activation tasks run while the adapter is still busy,
+                            // without recursively polling the foreground executor.
+                            let _in_use = inner.state.a11y.hold_adapter();
+                            activate(WA_INACTIVE);
+                            cx.spawn(async |_| {}).await;
+                            activate(WA_ACTIVE);
+                            cx.spawn(async |_| {}).await;
+                        }
+                        cx.background_executor()
+                            .dedicated()
+                            .name("screen-reader")
+                            .spawn(move |_| async move { screen_reader_finds_focus(hwnd) })
+                            .await
+                    }
+                    .await;
+                    *outcome.borrow_mut() = Some(result);
+                    // Destroy the window before the thread ends, so no message reaches its
+                    // accessibility adapter while thread-locals are torn down. Removing the
+                    // last window ends the app.
+                    match window {
+                        Ok(window) => {
+                            gpui_util::ResultExt::log_err(
+                                window.update(cx, |_, window, _| window.remove_window()),
+                            );
+                        }
+                        // SAFETY: called on the thread whose message loop `run` drives.
+                        Err(_) => unsafe { PostQuitMessage(0) },
+                    }
+                })
+                .detach();
             }
         });
 
-        let (headless, windowing, window) = outcome.take().context("launch task did not run")?;
-        assert!(headless);
-        assert_eq!(
-            windowing.expect_err("windowing should fail").to_string(),
-            "a platform created headless can't switch windowing modes",
-        );
-        assert_eq!(
-            window
-                .expect_err("opening a window should fail")
-                .to_string(),
-            "cannot open windows while headless",
-        );
+        let found_focus = outcome.take().context("launch task did not run")??;
+        assert!(found_focus, "the screen reader found no focused element");
         Ok(())
     }
 
@@ -2124,6 +2361,7 @@ mod tests {
 
     #[test]
     fn test_clipboard() {
+        let read_from_clipboard = || crate::read_from_clipboard(None);
         let item = ClipboardItem::new_string("你好，我是张小白".to_string());
         write_to_clipboard(item.clone());
         assert_eq!(read_from_clipboard(), Some(item));
@@ -2162,6 +2400,44 @@ mod tests {
                 "a\nb\nc\rd".to_string(),
                 vec![6],
             )),
+        );
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn test_winrt_factories_survive_sequential_platform_lifetimes() {
+        const CHILD_ENV: &str = "GPUI_WINRT_FACTORY_CHILD";
+        const COMPLETED: &str = "Both WinRT platform lifetimes completed";
+
+        if std::env::var_os(CHILD_ENV).is_some() {
+            for _ in 0..2 {
+                let _platform =
+                    super::WindowsPlatform::new(true).expect("WindowsPlatform::new(true)");
+                // Release UISettings before teardown, leaving only the cached factory.
+                super::should_auto_hide_scrollbars().expect("read scrollbar settings");
+            }
+            println!("{COMPLETED}");
+            return;
+        }
+
+        let exe = std::env::current_exe().expect("current test executable path");
+        let output = super::new_std_command(&exe)
+            .args([
+                "--exact",
+                "platform::tests::test_winrt_factories_survive_sequential_platform_lifetimes",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .output()
+            .expect("failed to spawn isolated child test process");
+
+        // libtest also exits successfully when the exact filter matches no tests.
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains(COMPLETED),
+            "child test did not complete (status {:?})\nstdout:\n{stdout}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr),
         );
     }
 }

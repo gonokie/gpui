@@ -1,12 +1,8 @@
 use crate::{ActivityGuard, App, PlatformDispatcher, PlatformScheduler};
-#[cfg(not(target_family = "wasm"))]
-use futures::channel::mpsc;
-use futures::prelude::*;
+use futures::FutureExt as _;
 use gpui_scheduler::{Scheduler, SystemTime};
 use gpui_util::{TryFutureExt, TryFutureExtBacktrace};
 use std::{future::Future, sync::Arc, time::Duration};
-#[cfg(not(target_family = "wasm"))]
-use std::{marker::PhantomData, mem, pin::Pin};
 
 pub use gpui_scheduler::{
     DedicatedBuilder, DedicatedExecutor, FallibleTask, Instant,
@@ -81,9 +77,30 @@ where
     }
 }
 
+impl AsRef<gpui_scheduler::BackgroundExecutor> for BackgroundExecutor {
+    fn as_ref(&self) -> &gpui_scheduler::BackgroundExecutor {
+        &self.inner
+    }
+}
+
+impl From<BackgroundExecutor> for gpui_scheduler::BackgroundExecutor {
+    fn from(executor: BackgroundExecutor) -> Self {
+        executor.inner
+    }
+}
+
+impl From<&BackgroundExecutor> for gpui_scheduler::BackgroundExecutor {
+    fn from(executor: &BackgroundExecutor) -> Self {
+        executor.inner.clone()
+    }
+}
+
 impl BackgroundExecutor {
     #[doc(hidden)]
-    #[deprecated(note = "use ForegroundExecutor::background_executor() instead")]
+    #[deprecated(
+        since = "0.4.0",
+        note = "use ForegroundExecutor::background_executor() instead"
+    )]
     pub fn new(dispatcher: Arc<dyn PlatformDispatcher>) -> Self {
         ForegroundExecutor::new(dispatcher).background_executor()
     }
@@ -93,9 +110,17 @@ impl BackgroundExecutor {
         self.inner.dedicated()
     }
 
-    /// Returns an owned executor for code that depends only on `gpui_scheduler`.
+    /// Starts a dedicated session shared by all tasks spawned on the returned executor.
+    /// For a single task or a named thread, use [`Self::dedicated`] instead.
+    #[track_caller]
+    pub fn dedicated_executor(&self) -> DedicatedExecutor {
+        DedicatedExecutor::new(&self.inner)
+    }
+
+    /// Clones the background executor for use with libraries that depend on `gpui_scheduler`.
+    #[doc(hidden)]
     pub fn scheduler_executor(&self) -> gpui_scheduler::BackgroundExecutor {
-        self.inner.clone()
+        self.into()
     }
 
     /// Prevents App Nap-style throttling while the returned guard is held.
@@ -128,39 +153,6 @@ impl BackgroundExecutor {
         R: Send + 'static,
     {
         self.inner.spawn_with_priority(priority, future)
-    }
-
-    /// Runs background tasks that may borrow from their environment and waits for all of them to complete.
-    ///
-    /// Dropping the returned future cancels its tasks and synchronously waits for their futures to
-    /// be destroyed before returning.
-    #[cfg(not(target_family = "wasm"))]
-    pub async fn scoped<'scope, F>(&self, scheduler: F)
-    where
-        F: FnOnce(&mut Scope<'scope>),
-    {
-        self.scoped_priority(Priority::default(), scheduler).await;
-    }
-
-    /// Runs prioritized background tasks that may borrow from their environment and waits for all
-    /// of them to complete.
-    ///
-    /// Dropping the returned future cancels its tasks and synchronously waits for their futures to
-    /// be destroyed before returning.
-    #[cfg(not(target_family = "wasm"))]
-    pub async fn scoped_priority<'scope, F>(&self, priority: Priority, scheduler: F)
-    where
-        F: FnOnce(&mut Scope<'scope>),
-    {
-        let mut scope = Scope::new(self.clone());
-        (scheduler)(&mut scope);
-        let spawned = mem::take(&mut scope.futures)
-            .into_iter()
-            .map(|f| self.spawn_with_priority(priority, f))
-            .collect::<Vec<_>>();
-        for task in spawned {
-            task.await;
-        }
     }
 
     /// Returns monotonic time, using the virtual clock in tests.
@@ -285,9 +277,27 @@ impl BackgroundExecutor {
     }
 }
 
+impl AsRef<gpui_scheduler::LocalExecutor> for ForegroundExecutor {
+    fn as_ref(&self) -> &gpui_scheduler::LocalExecutor {
+        &self.inner
+    }
+}
+
+impl From<ForegroundExecutor> for gpui_scheduler::LocalExecutor {
+    fn from(executor: ForegroundExecutor) -> Self {
+        executor.inner
+    }
+}
+
+impl From<&ForegroundExecutor> for gpui_scheduler::LocalExecutor {
+    fn from(executor: &ForegroundExecutor) -> Self {
+        executor.inner.clone()
+    }
+}
+
 impl ForegroundExecutor {
     /// Returns the scheduler for this foreground session.
-    pub(crate) fn scheduler(&self) -> &Arc<dyn Scheduler> {
+    fn scheduler(&self) -> &Arc<dyn Scheduler> {
         self.inner.scheduler()
     }
 
@@ -437,79 +447,10 @@ impl ForegroundExecutor {
         &self.dispatcher
     }
 
+    /// Clones the local executor for this foreground session.
     #[doc(hidden)]
-    #[deprecated(note = "use background_executor().dedicated() for dedicated work")]
     pub fn scheduler_executor(&self) -> SchedulerLocalExecutor {
-        self.inner.clone()
-    }
-}
-
-/// Scope manages a set of tasks that are enqueued and waited on together. See [`BackgroundExecutor::scoped`].
-#[cfg(not(target_family = "wasm"))]
-pub struct Scope<'a> {
-    executor: BackgroundExecutor,
-    futures: Vec<Pin<Box<dyn Future<Output = ()> + Send + 'static>>>,
-    tx: Option<mpsc::Sender<()>>,
-    rx: mpsc::Receiver<()>,
-    lifetime: PhantomData<&'a ()>,
-}
-
-#[cfg(not(target_family = "wasm"))]
-impl<'a> Scope<'a> {
-    fn new(executor: BackgroundExecutor) -> Self {
-        let (tx, rx) = mpsc::channel(1);
-        Self {
-            executor,
-            tx: Some(tx),
-            rx,
-            futures: Default::default(),
-            lifetime: PhantomData,
-        }
-    }
-
-    /// How many CPUs are available to the dispatcher.
-    pub fn num_cpus(&self) -> usize {
-        self.executor.num_cpus()
-    }
-
-    /// Spawn a future into this scope.
-    #[track_caller]
-    pub fn spawn<F>(&mut self, f: F)
-    where
-        F: Future<Output = ()> + Send + 'a,
-    {
-        let tx = self.tx.clone().unwrap();
-
-        // SAFETY: The 'a lifetime is guaranteed to outlive any of these futures because
-        // dropping this `Scope` blocks until all of the futures have resolved.
-        let f = unsafe {
-            mem::transmute::<
-                Pin<Box<dyn Future<Output = ()> + Send + 'a>>,
-                Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
-            >(Box::pin(async move {
-                f.await;
-                drop(tx);
-            }))
-        };
-        self.futures.push(f);
-    }
-}
-
-#[cfg(not(target_family = "wasm"))]
-impl Drop for Scope<'_> {
-    fn drop(&mut self) {
-        self.tx.take().unwrap();
-
-        // Wait until the channel is closed, which means that all of the spawned
-        // futures have resolved.
-        let future = async {
-            self.rx.next().await;
-        };
-        let mut future = std::pin::pin!(future);
-        self.executor
-            .inner
-            .scheduler()
-            .block(None, future.as_mut(), None);
+        self.into()
     }
 }
 
@@ -607,6 +548,31 @@ mod test {
         executor.advance_clock(elapsed);
         assert_eq!(executor.now(), start + elapsed);
         assert_eq!(executor.utc_now(), SystemTime::UNIX_EPOCH + elapsed);
+    }
+
+    #[test]
+    fn scheduler_conversions_preserve_the_executor_and_session() {
+        let dispatcher = Arc::new(TestDispatcher::new(0));
+        let foreground = ForegroundExecutor::new(dispatcher.clone());
+        let background = foreground.background_executor();
+        let scheduler: Arc<dyn Scheduler> = dispatcher.scheduler().clone();
+        let session = dispatcher.session_id();
+
+        assert!(std::ptr::eq(foreground.as_ref(), &foreground.inner));
+        assert!(std::ptr::eq(background.as_ref(), &background.inner));
+        let explicit_local = foreground.scheduler_executor();
+        let explicit_worker = background.scheduler_executor();
+        let local: gpui_scheduler::LocalExecutor = (&foreground).into();
+        let worker: gpui_scheduler::BackgroundExecutor = (&background).into();
+        let moved_local: gpui_scheduler::LocalExecutor = foreground.into();
+        let moved_worker: gpui_scheduler::BackgroundExecutor = background.into();
+        for executor in [explicit_local, local, moved_local] {
+            assert!(Arc::ptr_eq(executor.scheduler(), &scheduler));
+            assert_eq!(executor.session_id(), session);
+        }
+        for executor in [explicit_worker, worker, moved_worker] {
+            assert!(Arc::ptr_eq(executor.scheduler(), &scheduler));
+        }
     }
 
     #[test]

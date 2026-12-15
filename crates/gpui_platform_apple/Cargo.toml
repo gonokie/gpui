@@ -41,7 +41,6 @@ futures.workspace = true
 # WARNING: If you change this, you must also publish a new version of zed-font-kit to crates.io
 font-kit = { workspace = true, optional = true, features = ["source"] }
 gpui_util.workspace = true
-image.workspace = true
 libc.workspace = true
 log.workspace = true
 mach2.workspace = true
@@ -81,7 +80,7 @@ pathfinder_geometry = { workspace = true, optional = true }
 smallvec.workspace = true
 thiserror.workspace = true
 
-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.build-dependencies]
+[build-dependencies]
 cbindgen.workspace = true
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dev-dependencies]

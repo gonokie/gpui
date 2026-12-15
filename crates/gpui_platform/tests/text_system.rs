@@ -8,7 +8,8 @@ use anyhow::{Context as _, Result};
 use gpui::{
     FallbackFontClass, Font, FontFallbacks, FontFeatures, FontId, FontMetrics, FontRun, FontStyle,
     FontWeight, GlyphId, LineLayout, MissingGlyph, MissingGlyphSink, Pixels, PlatformTextSystem,
-    RenderGlyphParams, SharedString, TextRun, TextSystem, WindowTextSystem, font, px,
+    RenderGlyphParams, SharedString, SvgRenderer, SvgTextFont, TextRun, TextSystem,
+    WindowTextSystem, font, px,
 };
 use std::{
     borrow::Cow,
@@ -22,6 +23,10 @@ const VARIABLE_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestVaria
 const WEIGHT_AXIS_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestWeightAxis.ttf");
 const IBM_PLEX: &[u8] =
     include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
+const NOTO_ARABIC: &[u8] =
+    include_bytes!("../../gpui_visual_tests/fonts/noto/NotoSansArabic-Regular.ttf");
+const NOTO_HEBREW: &[u8] =
+    include_bytes!("../../gpui_visual_tests/fonts/noto/NotoSansHebrew-Regular.ttf");
 const LILEX: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
 const LILEX_BOLD: &[u8] = include_bytes!("../../../assets/fonts/lilex/Lilex-Bold.ttf");
 const FEATURES_FONT: &[u8] = include_bytes!("../../gpui/test_fonts/GpuiTestFeatures.ttf");
@@ -82,6 +87,35 @@ const OPENTYPE_FEATURES: &[(&str, char, FeatureDefault)] = &[
 const PARAGRAPH_SEPARATORS: &[char] = &[
     '\u{000a}', '\u{000d}', '\u{001c}', '\u{001d}', '\u{001e}', '\u{0085}', '\u{2029}',
 ];
+
+#[test]
+fn svg_uses_fonts_registered_on_the_shared_text_system() -> Result<()> {
+    let system = Arc::new(TextSystem::new(gpui_platform::current_text_system()));
+    let renderer = SvgRenderer::new(Arc::new(()), system.clone());
+    system.add_fonts(vec![
+        Cow::Borrowed(COLOR_FONT),
+        Cow::Borrowed(FORMAT_13_FONT),
+    ])?;
+    let font = SvgTextFont {
+        family: "Missing Family, GpuiTestFormat13",
+        weight: "normal",
+        style: "normal",
+        size: 20.,
+    };
+    let advance = renderer.measure_text_width("iW", &font)?;
+    // Both glyphs in GpuiTestFormat13 advance 600 units per 1000-unit em.
+    assert!((advance - 24.).abs() < 0.01, "measured {advance}px");
+    let stack = SvgTextFont {
+        family: "GpuiTestColor, GpuiTestFormat13",
+        ..font
+    };
+    let advance = renderer.measure_text_width("b", &stack)?;
+    assert!(
+        (advance - 12.).abs() < 0.01,
+        "fallback measured {advance}px"
+    );
+    Ok(())
+}
 
 #[test]
 fn variable_font_draws_bold_with_its_bold_instance() -> Result<()> {
@@ -256,6 +290,46 @@ fn shape_text_with_mixed_direction_paragraphs() -> Result<()> {
 }
 
 #[test]
+fn proportional_wrapping_and_end_truncation_agree() -> Result<()> {
+    use gpui::{IndentAdjustment, LineFragment, TruncateFrom};
+
+    let text_system = Arc::new(TextSystem::new(text_system_with_ibm_plex()?));
+    let window_text_system = WindowTextSystem::new(text_system.clone());
+    let text: SharedString = "i iW".into();
+    let font = font("IBM Plex Sans");
+    let size = px(16.);
+    let width = px(16.256);
+    let runs = [TextRun {
+        len: text.len(),
+        font: font.clone(),
+        ..Default::default()
+    }];
+    let mut wrapper = text_system.line_wrapper(font, size);
+
+    let shaped = window_text_system.shape_text(text.clone(), size, &runs, Some(width), None)?;
+    assert_eq!(shaped[0].row_count(), 3);
+
+    let (truncated, truncated_runs) =
+        wrapper.truncate_wrapped_line(text.clone(), width, 2, "…", &runs, TruncateFrom::End);
+    assert_ne!(truncated, text);
+    assert!(truncated.ends_with('…'));
+    let shaped =
+        window_text_system.shape_text(truncated, size, &truncated_runs, Some(width), None)?;
+    assert_eq!(shaped[0].row_count(), 2);
+
+    let breaks = wrapper
+        .wrap_line(
+            &[LineFragment::text(&text)],
+            width,
+            IndentAdjustment::NoIndent,
+        )
+        .map(|boundary| boundary.ix)
+        .collect::<Vec<_>>();
+    assert_eq!(breaks, [2, 3]);
+    Ok(())
+}
+
+#[test]
 fn layout_line_with_mixed_direction_paragraphs() -> Result<()> {
     let text_system = text_system_with_ibm_plex()?;
 
@@ -275,6 +349,91 @@ fn layout_line_with_mixed_direction_paragraphs() -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+// Wrapping walks the first glyph of each cluster from left to right. Marks
+// within a cluster can have their own offsets and need not be in x order.
+fn assert_visual_cluster_order(layout: &LineLayout) {
+    let mut clusters = layout
+        .runs
+        .iter()
+        .flat_map(|run| &run.glyphs)
+        .map(|glyph| (glyph.index, glyph.position.x))
+        .collect::<Vec<_>>();
+    clusters.dedup_by_key(|(index, _)| *index);
+    assert!(
+        clusters.is_sorted_by_key(|&(_, x)| x),
+        "expected clusters from left to right, got {clusters:?}"
+    );
+}
+
+/// Switching between Arabic and Hebrew forces real font changes within one
+/// RTL word, even on a machine with just one weight of each font.
+#[test]
+fn rtl_word_keeps_cluster_order_across_font_changes() -> Result<()> {
+    let system = text_system_with_ibm_plex()?;
+    system.add_fonts(vec![Cow::Borrowed(NOTO_ARABIC), Cow::Borrowed(NOTO_HEBREW)])?;
+    let font_id = system.font_id(&Font {
+        fallbacks: Some(FontFallbacks::from_fonts(vec![
+            "Noto Sans Arabic".into(),
+            "Noto Sans Hebrew".into(),
+        ])),
+        ..font("IBM Plex Sans")
+    })?;
+    for (text, expected) in [
+        ("אבأ", &[4, 2, 0][..]),
+        ("אבأגד 13", &[11, 12, 10, 8, 6, 4, 2, 0]),
+        ("ab אבأגד", &[0, 1, 2, 11, 9, 7, 5, 3]),
+    ] {
+        let runs = [FontRun {
+            len: text.len(),
+            font_id,
+        }];
+        let layout = system.layout_line(text, px(16.), &runs);
+        let hebrew = layout.font_id_for_index(text.find('א').unwrap()).unwrap();
+        let arabic = layout.font_id_for_index(text.find('أ').unwrap()).unwrap();
+        assert_ne!(hebrew, arabic);
+        assert_visual_cluster_order(&layout);
+        let mut indices = Vec::new();
+        for glyph in layout.runs.iter().flat_map(|run| &run.glyphs) {
+            assert_ne!(glyph.id, GlyphId(0));
+            indices.push(glyph.index);
+        }
+        indices.dedup();
+        assert_eq!(indices, expected, "{text:?}");
+    }
+    Ok(())
+}
+
+/// The wrapped paragraph from the text_scripts visual scene.
+#[test]
+fn wrapped_arabic_stays_inside_its_rows() -> Result<()> {
+    let text_system = text_system_with_ibm_plex()?;
+    text_system.add_fonts(vec![Cow::Borrowed(NOTO_ARABIC)])?;
+    let system = WindowTextSystem::new(Arc::new(TextSystem::new(text_system)));
+    let text = "هذا نص عربي طويل لاختبار التفاف الأسطر من اليمين إلى اليسار";
+    let runs = [TextRun {
+        len: text.len(),
+        font: Font {
+            fallbacks: Some(FontFallbacks::from_fonts(vec!["Noto Sans Arabic".into()])),
+            ..font("IBM Plex Sans")
+        },
+        ..Default::default()
+    }];
+    let width = px(200.);
+    let lines = system.shape_text(text.into(), px(16.), &runs, Some(width), None)?;
+    let line = &lines[0];
+    assert_visual_cluster_order(&line.unwrapped_layout);
+    assert!(line.row_count() > 1);
+    for row in line.rows() {
+        assert!(row.width() > Pixels::ZERO && row.width() <= width);
+        for (_, glyphs) in row.runs() {
+            for glyph in glyphs {
+                assert_ne!(glyph.id, GlyphId(0));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -301,6 +460,7 @@ fn layout_line_orders_words_by_the_paragraph_direction() -> Result<()> {
     }
     for (text, right_to_left) in cases {
         let layout = layout_text(&*text_system, text)?;
+        assert_visual_cluster_order(&layout);
         let x = |character: char| {
             let index = text.find(character).expect("character is in the text");
             layout
@@ -417,7 +577,12 @@ fn separators_take_no_space_in_shaped_lines() -> Result<()> {
         ..regular.clone()
     };
 
-    for separator in ['\u{2028}', '\u{2029}'] {
+    let separators = cfg_select! {
+        // DirectWrite also starts a new line at CR, VT, FF and NEL.
+        target_os = "windows" => ['\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}'],
+        _ => ['\u{2028}', '\u{2029}'],
+    };
+    for separator in separators {
         let without_separators = |text: &str| -> String {
             text.chars()
                 .filter(|character| *character != separator)
@@ -716,6 +881,92 @@ fn byte_order_marks_shape_no_glyphs() -> Result<()> {
                         .all(|(&x, &ab_x)| close(x, ab_x)),
                 "{context}: glyphs at {positions:?}, \"ab\" at {ab_positions:?}"
             );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn unicode_shaping_preserves_byte_offsets_and_graphemes() -> Result<()> {
+    let platform = text_system_with_ibm_plex()?;
+    platform.add_fonts(vec![Cow::Borrowed(LILEX)])?;
+    let system = WindowTextSystem::new(Arc::new(TextSystem::new(platform)));
+    for cluster in [
+        "é",
+        "v\u{304}",
+        "e\u{301}\u{323}",
+        "か\u{3099}",
+        "א\u{5b0}",
+        "س\u{64e}",
+        "\u{200b}",
+        "\u{ad}",
+        "\u{a0}",
+        "𐐀",
+        "👍🏽",
+        "🇯🇵",
+        "👩\u{200d}💻",
+        "1\u{fe0f}\u{20e3}",
+    ] {
+        let text = format!("x{cluster}y");
+        let suffix = text.len() - 1;
+        for split in [false, true] {
+            let runs = if split {
+                text.chars()
+                    .enumerate()
+                    .map(|(i, ch)| TextRun {
+                        len: ch.len_utf8(),
+                        font: font(if i % 2 == 0 { "IBM Plex Sans" } else { "Lilex" }),
+                        ..Default::default()
+                    })
+                    .collect()
+            } else {
+                vec![TextRun {
+                    len: text.len(),
+                    font: font("IBM Plex Sans"),
+                    ..Default::default()
+                }]
+            };
+            let lines =
+                system.shape_text(text.clone().into(), px(16.), &runs, Some(px(1.)), None)?;
+            let [line] = lines.as_slice() else {
+                panic!("expected one hard line for {text:?}")
+            };
+            assert_eq!(line.len(), text.len());
+            assert!(line.row_count() >= 2, "{text:?}, split={split}");
+            let layout = &line.unwrapped_layout;
+            let mut offsets = Vec::new();
+            for (row_ix, row) in line.rows().enumerate() {
+                for (font_id, glyphs) in row.runs() {
+                    for glyph in glyphs {
+                        let index = glyph.index;
+                        assert!(
+                            index < text.len() && text.is_char_boundary(index),
+                            "{text:?}: {glyph:?}"
+                        );
+                        assert!(
+                            f32::from(glyph.position.x).is_finite()
+                                && f32::from(glyph.position.y).is_finite()
+                        );
+                        if !offsets.iter().any(|&(offset, _)| offset == index) {
+                            assert_eq!(layout.x_for_index(index), glyph.position.x, "{text:?}");
+                            assert_eq!(layout.font_id_for_index(index), Some(font_id), "{text:?}");
+                        }
+                        offsets.push((index, row_ix));
+                    }
+                }
+            }
+            offsets.sort_unstable();
+            assert_eq!(offsets.first().map(|pair| pair.0), Some(0), "{text:?}");
+            assert_eq!(offsets.last().map(|pair| pair.0), Some(suffix), "{text:?}");
+            for pair in offsets.windows(2) {
+                let (index, row) = pair[1];
+                if pair[0].1 != row {
+                    assert!(
+                        pair[0].0 != index && (index == 1 || index == suffix),
+                        "{text:?}, split={split}: break at byte {index}"
+                    );
+                }
+            }
         }
     }
     Ok(())

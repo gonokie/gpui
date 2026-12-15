@@ -694,7 +694,7 @@ impl<'a, 'measurement> BenchAppContext<'a, 'measurement> {
     pub fn set_asset_source(&mut self, asset_source: impl AssetSource) {
         let asset_source: Arc<dyn AssetSource> = Arc::new(asset_source);
         let mut app = self.app.borrow_mut();
-        app.svg_renderer = SvgRenderer::new(asset_source.clone());
+        app.svg_renderer = SvgRenderer::new(asset_source.clone(), app.text_system.clone());
         app.asset_source = asset_source;
     }
 
@@ -1745,6 +1745,12 @@ mod tests {
         );
     }
 
+    fn blank_image(size: crate::Size<crate::DevicePixels>) -> Result<crate::BgraImage> {
+        let width = size.width.0.max(1) as u32;
+        let height = size.height.0.max(1) as u32;
+        crate::BgraImage::from_bgra(width, height, vec![0; width as usize * height as usize * 4])
+    }
+
     struct RecordingRenderer {
         atlas: Arc<dyn crate::PlatformAtlas>,
         next_frame_ms: u64,
@@ -1770,11 +1776,8 @@ mod tests {
             &mut self,
             _scene: &crate::Scene,
             size: crate::Size<crate::DevicePixels>,
-        ) -> Result<image::RgbaImage> {
-            Ok(image::RgbaImage::new(
-                size.width.0.max(1) as u32,
-                size.height.0.max(1) as u32,
-            ))
+        ) -> Result<crate::BgraImage> {
+            blank_image(size)
         }
 
         fn render_scene(
@@ -1940,11 +1943,8 @@ mod tests {
                 &mut self,
                 _scene: &crate::Scene,
                 size: crate::Size<crate::DevicePixels>,
-            ) -> Result<image::RgbaImage> {
-                Ok(image::RgbaImage::new(
-                    size.width.0.max(1) as u32,
-                    size.height.0.max(1) as u32,
-                ))
+            ) -> Result<crate::BgraImage> {
+                blank_image(size)
             }
 
             fn render_scene(

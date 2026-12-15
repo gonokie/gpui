@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
     rc::{Rc, Weak},
     str::FromStr,
-    sync::{Arc, Once, atomic::AtomicBool},
+    sync::{Arc, Once},
     time::{Duration, Instant},
 };
 
@@ -30,7 +30,7 @@ use windows::{
 };
 
 use crate::direct_manipulation::DirectManipulationHandler;
-use crate::graphics::{GraphicsRenderer, GraphicsSession};
+use crate::graphics::{GraphicsRenderer, WindowGraphics};
 use crate::*;
 use gpui::*;
 
@@ -81,18 +81,22 @@ pub(crate) struct WindowsWindowState {
     pub(crate) force_render_pending: Cell<bool>,
 
     pub(crate) click_state: ClickState,
-    pub(crate) current_cursor: Cell<Option<HCURSOR>>,
-    /// Shared with [`WindowsPlatformState::cursor_visible`].
-    pub(crate) cursor_visible: Arc<AtomicBool>,
+    /// Windows owns the cursor on resize borders until the next WM_SETCURSOR.
+    pub(crate) resizing_cursor: Cell<bool>,
     pub(crate) nc_button_pressed: Cell<Option<u32>>,
 
     pub(crate) display: Cell<WindowsDisplay>,
     /// Shared with [`WindowsPlatformState::draw_coordinator`] and every other window.
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
     fullscreen: Cell<Option<StyleAndBounds>>,
+    /// Client bounds in destination device pixels requested by `set_bounds`,
+    /// held across the synchronous `SetWindowPos` call so `WM_DPICHANGED`
+    /// applies them with the new DPI's border offsets instead of Windows'
+    /// suggested rectangle.
+    pub(crate) pending_dpi_change_bounds: Cell<Option<Bounds<DevicePixels>>>,
     pending_show: Cell<Option<SHOW_WINDOW_CMD>>,
     hwnd: HWND,
-    pub(crate) a11y: RefCell<Option<A11yState>>,
+    pub(crate) a11y: A11yState,
     pub(crate) mouse_position: Cell<Point<Pixels>>,
     /// The `CF_HDROP` data of a drag that `start_external_drag` accepted, waiting for
     /// `WM_GPUI_START_EXTERNAL_DRAG` to start the OS drag outside of GPUI's update.
@@ -101,7 +105,7 @@ pub(crate) struct WindowsWindowState {
 
 pub(crate) struct WindowsWindowInner {
     hwnd: HWND,
-    platform: Weak<WindowsPlatformInner>,
+    pub(crate) platform: Weak<WindowsPlatformInner>,
     pub(crate) destroyed: Cell<bool>,
     pub(crate) dialog_owner: Rc<crate::dialog::DialogOwner>,
     drop_target_helper: IDropTargetHelper,
@@ -123,12 +127,10 @@ pub(crate) struct WindowsWindowInner {
 impl WindowsWindowState {
     fn new(
         hwnd: HWND,
-        graphics: &GraphicsSession,
+        graphics: &WindowGraphics,
         client_bounds: Bounds<DevicePixels>,
         restore_bounds: Bounds<DevicePixels>,
         fullscreen: Option<StyleAndBounds>,
-        current_cursor: Option<HCURSOR>,
-        cursor_visible: Arc<AtomicBool>,
         display: WindowsDisplay,
         min_size: Option<Size<Pixels>>,
         appearance: WindowAppearance,
@@ -154,10 +156,7 @@ impl WindowsWindowState {
             size: restore_bounds.size.to_pixels(scale_factor),
         };
         let restore_from_minimized = None;
-        let font_params = system_font_rendering_params();
-        #[cfg(feature = "d3d11")]
-        let font_params = font_params.into();
-        let mut renderer = graphics.create_renderer(hwnd, font_params)?;
+        let mut renderer = graphics.create_renderer(hwnd)?;
         renderer.resize(client_bounds.size);
         let callbacks = Callbacks::default();
         let input_handler = None;
@@ -195,16 +194,16 @@ impl WindowsWindowState {
             renderer: RefCell::new(renderer),
             force_render_pending: Cell::new(false),
             click_state,
-            current_cursor: Cell::new(current_cursor),
-            cursor_visible,
+            resizing_cursor: Cell::new(false),
             nc_button_pressed: Cell::new(nc_button_pressed),
             display: Cell::new(display),
             fullscreen: Cell::new(fullscreen),
+            pending_dpi_change_bounds: Cell::new(None),
             pending_show: Cell::new(None),
             hwnd,
             draw_coordinator,
             direct_manipulation,
-            a11y: RefCell::new(None),
+            a11y: A11yState::default(),
             mouse_position: Cell::new(Point::default()),
             pending_external_drag: RefCell::new(None),
         })
@@ -226,18 +225,20 @@ impl WindowsWindowState {
         }
     }
 
+    fn placement(&self) -> Result<WINDOWPLACEMENT> {
+        let mut placement = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: The window is alive and placement has the required length.
+        unsafe { GetWindowPlacement(self.hwnd, &mut placement) }
+            .context("failed to get window placement")?;
+        Ok(placement)
+    }
+
     // Calculate the bounds used for saving and whether the window is maximized.
     fn calculate_window_bounds(&self) -> (Bounds<Pixels>, bool) {
-        let placement = unsafe {
-            let mut placement = WINDOWPLACEMENT {
-                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
-                ..Default::default()
-            };
-            GetWindowPlacement(self.hwnd, &mut placement)
-                .context("failed to get window placement")
-                .log_err();
-            placement
-        };
+        let placement = self.placement().log_err().unwrap_or_default();
         (
             calculate_client_rect(
                 placement.rcNormalPosition,
@@ -270,6 +271,17 @@ impl WindowsWindowState {
 }
 
 impl WindowsWindowInner {
+    pub(crate) fn apply_cursor(&self, cursor: Option<HCURSOR>) -> bool {
+        // SAFETY: The window and the shared system cursor belong to the live UI thread.
+        unsafe {
+            if self.state.resizing_cursor.get() || !IsWindowEnabled(self.hwnd).as_bool() {
+                return false;
+            }
+            SetCursor(cursor);
+        }
+        true
+    }
+
     pub(crate) fn unregister(&self) {
         if let Some(platform) = self.platform.upgrade() {
             platform.unregister_window(self.hwnd);
@@ -294,8 +306,6 @@ impl WindowsWindowInner {
             context.client_bounds,
             context.restore_bounds,
             context.fullscreen,
-            context.current_cursor,
-            context.cursor_visible.clone(),
             context.display,
             context.min_size,
             context.appearance,
@@ -323,6 +333,46 @@ impl WindowsWindowInner {
             parent_hwnd: context.parent_hwnd,
             windows_build_number: context.windows_build_number,
         }))
+    }
+
+    // DWM can only measure the border once we have an HWND. Grow the restored
+    // frame upwards before showing it, keeping the requested client bounds.
+    fn reserve_visible_frame(&self) -> Result<()> {
+        let top = visible_frame_thickness(self.hwnd)?;
+        if top == 0 {
+            return Ok(());
+        }
+        if let Some(mut restored) = self.state.fullscreen.get() {
+            self.state.border_offset.set_top(top);
+            restored.y -= top;
+            restored.cy += top;
+            self.state.fullscreen.set(Some(restored));
+        } else {
+            let mut placement = self.state.placement()?;
+            placement.rcNormalPosition.top -= top;
+            placement.showCmd = SW_HIDE.0 as u32;
+            self.state.border_offset.set_top(top);
+            // SAFETY: This placement belongs to the still-hidden window being created.
+            if let Err(error) = unsafe { SetWindowPlacement(self.hwnd, &placement) } {
+                self.state.border_offset.set_top(0);
+                return Err(error.into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn request_window_menu(&self, screen_position: LPARAM) {
+        // TrackPopupMenu pumps messages. Start it outside the GPUI update that requested it.
+        // SAFETY: The message carries only the window token and signed screen coordinates.
+        unsafe {
+            PostMessageW(
+                Some(self.hwnd),
+                WM_GPUI_SHOW_WINDOW_MENU,
+                WPARAM(self.validation_number),
+                screen_position,
+            )
+        }
+        .log_err();
     }
 
     fn toggle_fullscreen(self: &Rc<Self>) {
@@ -428,8 +478,6 @@ struct WindowCreateContext {
     is_minimizable: bool,
     min_size: Option<Size<Pixels>>,
     executor: ForegroundExecutor,
-    current_cursor: Option<HCURSOR>,
-    cursor_visible: Arc<AtomicBool>,
     drop_target_helper: IDropTargetHelper,
     validation_number: usize,
     main_receiver: PriorityQueueReceiver<RunnableVariant>,
@@ -437,7 +485,7 @@ struct WindowCreateContext {
     platform: Weak<WindowsPlatformInner>,
     appearance: WindowAppearance,
     windows_build_number: u32,
-    graphics: GraphicsSession,
+    graphics: WindowGraphics,
     draw_coordinator: Rc<DrawCoordinator>,
     parent_hwnd: Option<HWND>,
     border_offset: WindowBorderOffset,
@@ -461,8 +509,6 @@ impl WindowsWindow {
         let WindowCreationInfo {
             icon,
             executor,
-            current_cursor,
-            cursor_visible,
             drop_target_helper,
             validation_number,
             main_receiver,
@@ -472,6 +518,11 @@ impl WindowsWindow {
             graphics,
             draw_coordinator,
         } = creation_info;
+        #[cfg(test)]
+        anyhow::ensure!(
+            !params.show || !matches!(graphics, WindowGraphics::Unrendered),
+            "unrendered test windows must stay hidden"
+        );
         register_window_class(icon);
         let parent_hwnd = if params.kind == WindowKind::Dialog {
             let parent_window = unsafe { GetActiveWindow() };
@@ -579,8 +630,6 @@ impl WindowsWindow {
             is_minimizable: params.is_minimizable,
             min_size: params.window_min_size,
             executor,
-            current_cursor,
-            cursor_visible,
             drop_target_helper,
             validation_number,
             main_receiver,
@@ -624,6 +673,8 @@ impl WindowsWindow {
         configure_dwm_dark_mode(hwnd, appearance);
         if params.kind == WindowKind::PopUp {
             hide_dwm_border(hwnd, windows_build_number);
+        } else if hide_title_bar && windows_build_number >= 22000 {
+            this.reserve_visible_frame().log_err();
         }
         // Both show the window in the state it was created in, while
         // `SW_SHOWNOACTIVATE` would restore a maximized window.
@@ -676,22 +727,23 @@ impl Drop for WindowsWindow {
         self.inner.state.callbacks.request_frame.take();
         self.inner.dialog_owner.close();
         unsafe { ShowWindowAsync(self.inner.hwnd, SW_HIDE).ok().log_err() };
-        // clone this `Rc` to prevent early release of the pointer
         let this = self.inner.clone();
-        self.inner
-            .executor
-            .spawn(async move {
-                this.dialog_owner.when_idle().await;
-                if this.destroyed.get() {
-                    return;
-                }
-                let handle = this.hwnd;
-                unsafe {
-                    RevokeDragDrop(handle).log_err();
-                    DestroyWindow(handle).log_err();
-                }
-            })
-            .detach();
+        let destruction = self.inner.executor.spawn(async move {
+            this.dialog_owner.when_idle().await;
+            if this.destroyed.get() {
+                return;
+            }
+            // SAFETY: the owner thread still has a live HWND and no dialog is using it.
+            unsafe {
+                RevokeDragDrop(this.hwnd).log_err();
+                DestroyWindow(this.hwnd).log_err();
+            }
+        });
+        if let Some(platform) = self.inner.platform.upgrade() {
+            platform.track_window_destruction(destruction);
+        } else {
+            destruction.detach();
+        }
     }
 }
 
@@ -737,6 +789,53 @@ impl PlatformWindow for WindowsWindow {
                     .context("unable to set window content size")
                     .log_err();
                 }
+            })
+            .detach();
+    }
+
+    fn set_bounds(&mut self, bounds: Bounds<Pixels>, display_id: Option<DisplayId>) {
+        let this = self.inner.clone();
+        self.inner
+            .executor
+            .spawn(async move {
+                if this.destroyed.get() || this.state.is_fullscreen() || this.state.is_maximized() {
+                    return;
+                }
+                // SAFETY: `this.hwnd` is still live (checked above) and this task runs on the UI thread.
+                if unsafe { IsIconic(this.hwnd) }.as_bool() {
+                    return;
+                }
+                let scale_factor = match display_id {
+                    Some(display_id) => {
+                        let Some(display) = WindowsDisplay::new(display_id) else {
+                            return;
+                        };
+                        display.scale_factor()
+                    }
+                    None => this.state.scale_factor.get(),
+                };
+                let physical_bounds = bounds.to_device_pixels(scale_factor);
+                let rect = calculate_window_rect(physical_bounds, &this.state.border_offset);
+
+                this.state
+                    .pending_dpi_change_bounds
+                    .set(Some(physical_bounds));
+                // SAFETY: `this.hwnd` is still live (checked above) and this task runs on the UI thread.
+                unsafe {
+                    SetWindowPos(
+                        this.hwnd,
+                        None,
+                        rect.left,
+                        rect.top,
+                        rect.right - rect.left,
+                        rect.bottom - rect.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                    .context("unable to set window bounds")
+                    .log_err();
+                }
+                this.state.pending_dpi_change_bounds.set(None);
+                this.reconcile_display(this.hwnd);
             })
             .detach();
     }
@@ -1088,7 +1187,7 @@ impl PlatformWindow for WindowsWindow {
     }
 
     #[cfg(feature = "test-support")]
-    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<image::RgbaImage> {
+    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<gpui::BgraImage> {
         self.state
             .renderer
             .borrow_mut()
@@ -1104,7 +1203,7 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {
-        self.state.renderer.borrow().gpu_specs().log_err()
+        self.state.renderer.borrow().gpu_specs()
     }
 
     fn update_ime_position(&self, bounds: Bounds<Pixels>) {
@@ -1117,6 +1216,19 @@ impl PlatformWindow for WindowsWindow {
 
         self.inner
             .update_ime_position(self.inner.hwnd, caret_position);
+    }
+
+    fn show_window_menu(&self, position: Point<Pixels>) {
+        let position = position.scale(self.scale_factor());
+        let mut screen = POINT {
+            x: position.x.as_f32().round() as i32,
+            y: position.y.as_f32().round() as i32,
+        };
+        // SAFETY: The window is alive and screen is a writable client point.
+        if unsafe { ClientToScreen(self.hwnd, &mut screen) }.as_bool() {
+            let packed = (screen.y as u32) << 16 | screen.x as u16 as u32;
+            self.request_window_menu(LPARAM(packed as isize));
+        }
     }
 
     fn can_start_external_drag(&self) -> bool {
@@ -1171,23 +1283,21 @@ impl PlatformWindow for WindowsWindow {
             callback: callbacks.activation,
         };
 
-        *self.state.a11y.borrow_mut() = Some(A11yState {
+        *self.state.a11y.adapter.borrow_mut() = Some(A11yAdapter {
             adapter,
             activation_handler,
         });
     }
 
     fn a11y_tree_update(&self, tree_update: accesskit::TreeUpdate) {
-        let events = {
-            let mut a11y = self.state.a11y.borrow_mut();
-            a11y.as_mut()
-                .and_then(|a11y| a11y.adapter.update_if_active(|| tree_update))
-        };
-        // The borrow must be dropped before raising events, because
+        let events = self
+            .state
+            .a11y
+            .with_adapter(|a11y| a11y.adapter.update_if_active(|| tree_update));
+        // Release the adapter before raising events, because
         // `events.raise()` calls `UiaRaiseAutomationPropertyChangedEvent`
         // which may send a nested `WM_GETOBJECT` back into this window
-        // procedure, re-entering `handle_wm_getobject` which also borrows
-        // `self.state.a11y`.
+        // procedure, re-entering `handle_wm_getobject` which also needs the adapter.
         if let Some(events) = events {
             events.raise();
         }
@@ -1198,7 +1308,55 @@ impl PlatformWindow for WindowsWindow {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct A11yState {
+    adapter: RefCell<Option<A11yAdapter>>,
+    pending_focus: Cell<Option<bool>>,
+}
+
+impl A11yState {
+    pub(crate) fn with_adapter<T>(
+        &self,
+        f: impl FnOnce(&mut A11yAdapter) -> Option<T>,
+    ) -> Option<T> {
+        let result = self.adapter.borrow_mut().as_mut().and_then(f);
+        self.flush_pending_focus();
+        result
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_adapter(&self) -> impl Drop + '_ {
+        let adapter = self.adapter.borrow_mut();
+        gpui_util::defer(move || {
+            drop(adapter);
+            self.flush_pending_focus();
+        })
+    }
+
+    fn flush_pending_focus(&self) {
+        if let Some(focused) = self.pending_focus.take() {
+            self.update_window_focus(focused);
+        }
+    }
+
+    pub(crate) fn update_window_focus(&self, focused: bool) {
+        // A nested message loop can run the activation task while AccessKit is still
+        // building the tree. The outer borrow will apply the latest focus on return.
+        let Ok(mut adapter) = self.adapter.try_borrow_mut() else {
+            self.pending_focus.set(Some(focused));
+            return;
+        };
+        let events = adapter
+            .as_mut()
+            .and_then(|a11y| a11y.adapter.update_window_focus_state(focused));
+        drop(adapter);
+        if let Some(events) = events {
+            events.raise();
+        }
+    }
+}
+
+pub(crate) struct A11yAdapter {
     pub(crate) adapter: accesskit_windows::Adapter,
     pub(crate) activation_handler: A11yActivationHandler,
 }
@@ -1553,14 +1711,18 @@ pub(crate) struct WindowBorderOffset {
     pub(crate) width_offset: Cell<i32>,
     pub(crate) height_offset: Cell<i32>,
     /// Distance from the window rect's top-left corner to the client area's, in device pixels.
-    /// The frame is not always split evenly: windows without a system title bar keep the client
-    /// top at the window top (see `handle_calc_client_size`), so all of `height_offset` is below.
+    /// Without a system title bar only the visible DWM border remains above the client.
     pub(crate) left_offset: Cell<i32>,
     pub(crate) top_offset: Cell<i32>,
     caption_height: Cell<i32>,
 }
 
 impl WindowBorderOffset {
+    fn set_top(&self, top: i32) {
+        let delta = top - self.top_offset.replace(top);
+        self.height_offset.set(self.height_offset.get() + delta);
+    }
+
     pub(crate) fn new(
         style: WINDOW_STYLE,
         ex_style: WINDOW_EX_STYLE,
@@ -1584,6 +1746,9 @@ impl WindowBorderOffset {
         let style = WINDOW_STYLE(get_window_long(hwnd, GWL_STYLE) as _);
         let ex_style = WINDOW_EX_STYLE(get_window_long(hwnd, GWL_EXSTYLE) as _);
         let new = Self::new(style, ex_style, dpi, hide_title_bar)?;
+        if hide_title_bar && self.top_offset.get() > 0 {
+            new.set_top(visible_frame_thickness(hwnd).unwrap_or(self.top_offset.get()));
+        }
         self.left_offset.set(new.left_offset.get());
         self.top_offset.set(new.top_offset.get());
         self.width_offset.set(new.width_offset.get());
@@ -1711,7 +1876,10 @@ fn register_drag_drop(window: &Rc<WindowsWindowInner>) -> Result<()> {
     Ok(())
 }
 
-fn calculate_window_rect(bounds: Bounds<DevicePixels>, border_offset: &WindowBorderOffset) -> RECT {
+pub(crate) fn calculate_window_rect(
+    bounds: Bounds<DevicePixels>,
+    border_offset: &WindowBorderOffset,
+) -> RECT {
     // NOTE:
     // The reason we're not using `AdjustWindowRectEx()` here is
     // that the size reported by this function is incorrect.
@@ -1782,6 +1950,20 @@ fn dwm_set_window_composition_attribute(hwnd: HWND, windows_build_number: u32, b
             return;
         }
     }
+}
+
+fn visible_frame_thickness(hwnd: HWND) -> Result<i32> {
+    let mut thickness = 0u32;
+    // SAFETY: The attribute writes a UINT into the supplied buffer.
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_VISIBLE_FRAME_BORDER_THICKNESS,
+            (&raw mut thickness).cast(),
+            std::mem::size_of_val(&thickness) as u32,
+        )?;
+    }
+    Ok(thickness as i32)
 }
 
 /// Pop-ups are created as overlapped windows, which Windows 11 outlines with its window border.
@@ -1889,9 +2071,355 @@ mod tests {
         ClickState, WindowBorderOffset, calculate_client_rect, calculate_window_rect,
         drop_files_global,
     };
+    use anyhow::Context as _;
     use gpui::{Bounds, DevicePixels, FileDragPaths, MouseButton, point, px, size};
     use std::{cell::Cell, path::PathBuf, time::Duration};
     use windows::Win32::UI::Shell::HDROP;
+
+    fn with_custom_title_bar<T: 'static>(
+        inspect: impl FnOnce(
+            &gpui::Window,
+            super::HWND,
+            Bounds<DevicePixels>,
+            &crate::WindowsPlatform,
+        ) -> T
+        + 'static,
+    ) -> anyhow::Result<T> {
+        use gpui::{AppContext, Application, Empty, WindowBounds, WindowOptions};
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use std::rc::Rc;
+        use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::PostQuitMessage};
+
+        let result = Rc::new(Cell::new(None));
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        Application::with_platform(platform.clone()).run({
+            let result = result.clone();
+            move |cx| {
+                let bounds = Bounds::centered(None, size(px(400.), px(300.)), cx);
+                let options = WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: None,
+                    show: false,
+                    ..Default::default()
+                };
+                let window = cx.open_window(options, move |window, cx| {
+                    let RawWindowHandle::Win32(handle) =
+                        HasWindowHandle::window_handle(window).unwrap().as_raw()
+                    else {
+                        unreachable!()
+                    };
+                    let hwnd = HWND(handle.hwnd.get() as _);
+                    let requested = bounds.to_device_pixels(window.scale_factor());
+                    result.set(Some(inspect(window, hwnd, requested, &platform)));
+                    cx.new(|_| Empty)
+                });
+                cx.foreground_executor()
+                    .spawn(async move {
+                        window.await.expect("hidden window did not open");
+                        // SAFETY: This is the test's own UI thread.
+                        unsafe { PostQuitMessage(0) };
+                    })
+                    .detach();
+            }
+        });
+        result.take().context("hidden window did not open")
+    }
+
+    #[test]
+    fn cursor_selection_reads_the_latest_style_before_dispatch() -> anyhow::Result<()> {
+        use crate::load_cursor;
+        use gpui::{CursorStyle, Platform};
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{HTCLIENT, SendMessageW, SetCursor, WM_SETCURSOR},
+        };
+
+        let (displayed, hand) = with_custom_title_bar(|_, hwnd, _, platform| {
+            let hand = load_cursor(CursorStyle::PointingHand).unwrap();
+            platform.set_cursor_style(CursorStyle::IBeam);
+            platform.set_cursor_style(CursorStyle::PointingHand);
+            // SAFETY: The test HWND and shared system cursors outlive dispatch.
+            let displayed = unsafe {
+                let previous = SetCursor(None);
+                SendMessageW(
+                    hwnd,
+                    WM_SETCURSOR,
+                    Some(WPARAM(hwnd.0 as usize)),
+                    Some(LPARAM(HTCLIENT as isize)),
+                );
+                SetCursor((!previous.is_invalid()).then_some(previous))
+            };
+            (displayed, hand)
+        })?;
+        assert_eq!(displayed, hand);
+        Ok(())
+    }
+
+    #[test]
+    fn restoring_the_cursor_leaves_resize_borders_to_windows() -> anyhow::Result<()> {
+        use crate::load_cursor;
+        use gpui::{CursorStyle, Platform};
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{
+                HTLEFT, SendMessageW, SetCursor, WM_NCMOUSEMOVE, WM_SETCURSOR,
+            },
+        };
+
+        let displayed = with_custom_title_bar(|_, hwnd, _, platform| {
+            platform.hide_cursor_until_mouse_moves();
+            // SAFETY: Both messages target the live test HWND and carry only scalar values.
+            unsafe {
+                let previous = SetCursor(None);
+                SendMessageW(
+                    hwnd,
+                    WM_SETCURSOR,
+                    Some(WPARAM(hwnd.0 as usize)),
+                    Some(LPARAM((HTLEFT | WM_NCMOUSEMOVE << 16) as isize)),
+                );
+                SendMessageW(hwnd, WM_NCMOUSEMOVE, Some(WPARAM(HTLEFT as usize)), None);
+                SetCursor((!previous.is_invalid()).then_some(previous))
+            }
+        })?;
+        assert_eq!(displayed, load_cursor(CursorStyle::ResizeLeftRight)?);
+        Ok(())
+    }
+
+    #[test]
+    fn synthetic_mouse_move_keeps_the_cursor_hidden() -> anyhow::Result<()> {
+        use gpui::Platform;
+        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_MOUSEMOVE};
+
+        let (stationary, moved) = with_custom_title_bar(|_, hwnd, _, platform| {
+            // SAFETY: The messages target the live test window and carry client coordinates.
+            unsafe {
+                SendMessageW(hwnd, WM_MOUSEMOVE, None, Some(super::LPARAM(0x0010_0010)));
+                platform.hide_cursor_until_mouse_moves();
+                SendMessageW(hwnd, WM_MOUSEMOVE, None, Some(super::LPARAM(0x0010_0010)));
+                let stationary = platform.is_cursor_visible();
+                SendMessageW(hwnd, WM_MOUSEMOVE, None, Some(super::LPARAM(0x0010_0011)));
+                (stationary, platform.is_cursor_visible())
+            }
+        })?;
+        assert!(!stationary);
+        assert!(moved);
+        Ok(())
+    }
+
+    #[test]
+    fn cursor_refresh_respects_capture_but_not_stale_hover() -> anyhow::Result<()> {
+        use crate::{WM_GPUI_CURSOR_STYLE_CHANGED, load_cursor};
+        use gpui::{CursorStyle, Platform};
+        use windows::Win32::UI::{
+            Input::KeyboardAndMouse::{ReleaseCapture, SetCapture},
+            WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SetCursor},
+        };
+
+        let (captured, released) = with_custom_title_bar(|_, hwnd, _, platform| {
+            let inner = super::window_from_hwnd(hwnd).unwrap();
+            let arrow = load_cursor(CursorStyle::Arrow).unwrap();
+            // SAFETY: Dispatch only the platform's cursor notification on its UI thread.
+            let refresh = || unsafe {
+                let mut msg = MSG::default();
+                let previous = SetCursor(Some(arrow));
+                let posted = PeekMessageW(
+                    &mut msg,
+                    Some(inner.platform_window_handle),
+                    WM_GPUI_CURSOR_STYLE_CHANGED,
+                    WM_GPUI_CURSOR_STYLE_CHANGED,
+                    PM_REMOVE,
+                )
+                .as_bool();
+                if posted {
+                    DispatchMessageW(&msg);
+                }
+                let displayed = SetCursor((!previous.is_invalid()).then_some(previous));
+                posted.then_some(displayed)
+            };
+            // SAFETY: Capture is scoped to the live test HWND on this thread.
+            unsafe { SetCapture(hwnd) };
+            platform.set_cursor_style(CursorStyle::IBeam);
+            platform.set_cursor_style(CursorStyle::PointingHand);
+            let captured = refresh();
+            // SAFETY: Release the capture acquired above before processing the next message.
+            unsafe { ReleaseCapture() }.unwrap();
+            inner.state.hovered.set(true);
+            let released = refresh();
+            (captured, released)
+        })?;
+        assert_eq!(captured, Some(load_cursor(CursorStyle::PointingHand)?));
+        assert_eq!(released, Some(load_cursor(CursorStyle::Arrow)?));
+        Ok(())
+    }
+
+    #[test]
+    fn custom_title_bar_keeps_the_client_below_the_visible_frame() -> anyhow::Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowInfo, WINDOWINFO};
+        if crate::util::windows_build_number() < 22000 {
+            return Ok(());
+        }
+        let (info, thickness, requested) = with_custom_title_bar(|_, hwnd, requested, _| {
+            let mut info = WINDOWINFO {
+                cbSize: std::mem::size_of::<WINDOWINFO>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: The window is alive and info has the required size.
+            unsafe { GetWindowInfo(hwnd, &mut info) }.unwrap();
+            (
+                info,
+                super::visible_frame_thickness(hwnd).unwrap(),
+                requested,
+            )
+        })?;
+        assert_eq!(info.rcClient.top - info.rcWindow.top, thickness);
+        assert_eq!(info.rcClient.top, requested.top().0);
+        assert_eq!(info.rcClient.bottom, requested.bottom().0);
+        Ok(())
+    }
+
+    #[test]
+    fn set_bounds_updates_client_rect_and_ignores_disconnected_display() -> anyhow::Result<()> {
+        use gpui::{AppContext, Application, DisplayId, Empty, WindowBounds, WindowOptions};
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use std::rc::Rc;
+        use windows::Win32::{
+            Foundation::HWND,
+            UI::WindowsAndMessaging::{GetWindowInfo, PostQuitMessage, WINDOWINFO},
+        };
+
+        let result = Rc::new(Cell::new(None));
+        Application::with_platform(Rc::new(crate::WindowsPlatform::for_window_tests()?)).run({
+            let result = result.clone();
+            move |cx| {
+                let initial = Bounds::centered(None, size(px(400.), px(300.)), cx);
+                let requested = Bounds::new(
+                    initial.origin + point(px(30.), px(40.)),
+                    size(px(520.), px(360.)),
+                );
+                let options = WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(initial)),
+                    titlebar: None,
+                    show: false,
+                    ..Default::default()
+                };
+                let window = cx.open_window(options, move |window, cx| {
+                    window.set_bounds(requested, None);
+                    // Explicit disconnected monitor ID must not clobber the requested bounds.
+                    window.set_bounds(
+                        Bounds::new(point(px(0.), px(0.)), size(px(200.), px(200.))),
+                        Some(DisplayId::new(0)),
+                    );
+                    cx.new(|_| Empty)
+                });
+                let executor = cx.foreground_executor().clone();
+                cx.spawn(async move |cx| {
+                    let handle = window.await.unwrap();
+                    // Wait one foreground turn so the FIFO tasks queued by `set_bounds` run.
+                    executor.spawn(async {}).await;
+                    let (info, expected) = cx.update(|cx| {
+                        handle
+                            .update(cx, |_, window, _| {
+                                let RawWindowHandle::Win32(raw) =
+                                    HasWindowHandle::window_handle(window).unwrap().as_raw()
+                                else {
+                                    unreachable!()
+                                };
+                                let hwnd = HWND(raw.hwnd.get() as _);
+                                let mut info = WINDOWINFO {
+                                    cbSize: std::mem::size_of::<WINDOWINFO>() as u32,
+                                    ..Default::default()
+                                };
+                                // SAFETY: The window is alive and `info` has the required size.
+                                unsafe { GetWindowInfo(hwnd, &mut info) }.unwrap();
+                                (info, requested.to_device_pixels(window.scale_factor()))
+                            })
+                            .unwrap()
+                    });
+                    result.set(Some((info, expected)));
+                    // SAFETY: This is the test's own UI thread.
+                    unsafe { PostQuitMessage(0) };
+                })
+                .detach();
+            }
+        });
+        let (info, expected) = result.take().expect("window did not open");
+        assert_eq!(info.rcClient.left, expected.left().0);
+        assert_eq!(info.rcClient.top, expected.top().0);
+        assert_eq!(info.rcClient.right, expected.right().0);
+        assert_eq!(info.rcClient.bottom, expected.bottom().0);
+        Ok(())
+    }
+
+    #[test]
+    fn custom_caption_requests_the_window_menu_at_the_release_point() -> anyhow::Result<()> {
+        use crate::{HiLoWord, WM_GPUI_SHOW_WINDOW_MENU};
+        use gpui::DispatchEventResult;
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{
+                HTCAPTION, MSG, PM_REMOVE, PeekMessageW, SendMessageW, WM_NCRBUTTONDOWN,
+                WM_NCRBUTTONUP,
+            },
+        };
+
+        let (consumed, prevented, unhandled, explicit, expected) =
+            with_custom_title_bar(|window, hwnd, bounds, _| {
+                let inner = super::window_from_hwnd(hwnd).unwrap();
+                let request = || {
+                    let mut msg = MSG::default();
+                    // SAFETY: Inspect only this window's posted request, without entering a modal loop.
+                    unsafe {
+                        PeekMessageW(
+                            &mut msg,
+                            Some(hwnd),
+                            WM_GPUI_SHOW_WINDOW_MENU,
+                            WM_GPUI_SHOW_WINDOW_MENU,
+                            PM_REMOVE,
+                        )
+                    }
+                    .as_bool()
+                    .then_some((
+                        i32::from(msg.lParam.signed_loword()),
+                        i32::from(msg.lParam.signed_hiword()),
+                    ))
+                };
+                let click = |result: DispatchEventResult| {
+                    inner
+                        .state
+                        .callbacks
+                        .input
+                        .set(Some(Box::new(move |_| result.clone())));
+                    let caption = Some(WPARAM(HTCAPTION as usize));
+                    // SAFETY: Both mouse messages carry coordinates, not pointers.
+                    unsafe {
+                        SendMessageW(hwnd, WM_NCRBUTTONDOWN, caption, Some(LPARAM(0x0010_fffc)));
+                        SendMessageW(hwnd, WM_NCRBUTTONUP, caption, Some(LPARAM(0x0011_fffd)));
+                    }
+                    request()
+                };
+                let consumed = click(DispatchEventResult::default());
+                let prevented = click(DispatchEventResult {
+                    propagate: true,
+                    default_prevented: true,
+                });
+                let unhandled = click(DispatchEventResult {
+                    propagate: true,
+                    default_prevented: false,
+                });
+                window.show_window_menu(point(px(32.), px(16.)));
+                let offset = size(px(32.), px(16.)).to_device_pixels(window.scale_factor());
+                let expected = (
+                    bounds.origin.x.0 + offset.width.0,
+                    bounds.origin.y.0 + offset.height.0,
+                );
+                (consumed, prevented, unhandled, request(), expected)
+            })?;
+        assert_eq!(consumed, None);
+        assert_eq!(prevented, None);
+        assert_eq!(unhandled, Some((-3, 17)));
+        assert_eq!(explicit, Some(expected));
+        Ok(())
+    }
 
     fn border(width: i32, height: i32, left: i32, top: i32) -> WindowBorderOffset {
         WindowBorderOffset {

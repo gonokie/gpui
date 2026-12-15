@@ -1,4 +1,4 @@
-use std::{cell::Cell, rc::Rc, sync::atomic::Ordering};
+use std::{cell::Cell, rc::Rc};
 
 use anyhow::Context as _;
 use gpui_util::ResultExt;
@@ -30,13 +30,12 @@ pub(crate) const WM_GPUI_KEYBOARD_LAYOUT_CHANGED: u32 = WM_GPUI_FORCE_UPDATE_WIN
 pub(crate) const WM_GPUI_GPU_DEVICE_LOST: u32 = WM_GPUI_KEYBOARD_LAYOUT_CHANGED + 1;
 pub(crate) const WM_GPUI_PRESENTABILITY_CHANGED: u32 = WM_GPUI_GPU_DEVICE_LOST + 1;
 pub(crate) const WM_GPUI_START_EXTERNAL_DRAG: u32 = WM_GPUI_PRESENTABILITY_CHANGED + 1;
+pub(crate) const WM_GPUI_SHOW_WINDOW_MENU: u32 = WM_GPUI_START_EXTERNAL_DRAG + 1;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 
-/// Coordinates window draws on the UI thread. Owned by the platform and
-/// shared with every window (like `WindowsPlatformState::cursor_visible`),
-/// because the coordination is inherently cross-window: while window A is
-/// drawing, a re-entrant paint request for window B must be deferred.
+/// Coordinates window draws on the UI thread. While window A is drawing,
+/// a re-entrant paint request for window B must be deferred.
 pub(crate) struct DrawCoordinator {
     /// Whether some window is currently inside `draw_window`. Win32 can
     /// re-enter the window procedure while a draw is in progress (e.g.
@@ -155,15 +154,15 @@ impl WindowsWindowInner {
             WM_PASTE => self.handle_paste_msg(),
             WM_IME_STARTCOMPOSITION => self.handle_ime_position(handle),
             WM_IME_COMPOSITION => self.handle_ime_composition(handle, lparam),
-            WM_SETCURSOR => self.handle_set_cursor(handle, lparam),
+            WM_SETCURSOR => self.handle_set_cursor(lparam),
             WM_SETTINGCHANGE => self.handle_system_settings_changed(handle, wparam, lparam),
             WM_INPUTLANGCHANGE => self.handle_input_language_changed(),
             WM_SHOWWINDOW => self.handle_window_visibility_changed(handle, wparam),
             DM_POINTERHITTEST => self.handle_dm_pointer_hit_test(wparam),
             WM_GETOBJECT => self.handle_wm_getobject(wparam, lparam),
             WM_GPUI_PRESENTABILITY_CHANGED => self.handle_presentability_changed(wparam),
-            WM_GPUI_CURSOR_STYLE_CHANGED
-            | WM_GPUI_FORCE_UPDATE_WINDOW
+            WM_GPUI_FORCE_UPDATE_WINDOW
+            | WM_GPUI_SHOW_WINDOW_MENU
             | WM_GPUI_START_EXTERNAL_DRAG => self.handle_gpui_events(handle, msg, wparam, lparam),
             #[cfg(feature = "d3d11")]
             WM_GPUI_GPU_DEVICE_LOST => self.handle_gpui_events(handle, msg, wparam, lparam),
@@ -183,25 +182,15 @@ impl WindowsWindowInner {
             self.state.scale_factor.get(),
         );
         self.state.origin.set(origin);
-        let size = self.state.logical_size.get();
-        let center_x = origin.x.as_f32() + size.width.as_f32() / 2.;
-        let center_y = origin.y.as_f32() + size.height.as_f32() / 2.;
-        let monitor_bounds = self.state.display.get().bounds();
-        if center_x < monitor_bounds.left().as_f32()
-            || center_x > monitor_bounds.right().as_f32()
-            || center_y < monitor_bounds.top().as_f32()
-            || center_y > monitor_bounds.bottom().as_f32()
-        {
-            // center of the window may have moved to another monitor
-            let monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONULL) };
-            // minimize the window can trigger this event too, in this case,
-            // monitor is invalid, we do nothing.
-            if !monitor.is_invalid() && self.state.display.get().handle != monitor {
-                // we will get the same monitor if we only have one
-                self.set_display(WindowsDisplay::new(
-                    WindowsDisplay::display_id_for_monitor(monitor),
-                )?);
-            }
+        // WM_MOVE can precede WM_SIZE, as when restoring a maximized window, so
+        // the previous client size can't tell whether the window changed monitor.
+        // SAFETY: `handle` is the live HWND receiving WM_MOVE on its UI thread.
+        let monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONULL) };
+        // Minimizing also sends WM_MOVE, with no monitor.
+        if !monitor.is_invalid() && self.state.display.get().handle != monitor {
+            self.set_display(WindowsDisplay::new(
+                WindowsDisplay::display_id_for_monitor(monitor),
+            )?);
         }
         if let Some(mut callback) = self.state.callbacks.moved.take() {
             callback();
@@ -355,7 +344,6 @@ impl WindowsWindowInner {
 
     fn handle_mouse_move_msg(&self, handle: HWND, lparam: LPARAM, wparam: WPARAM) -> Option<isize> {
         self.start_tracking_mouse(handle, TME_LEAVE);
-        self.restore_cursor_after_hide();
 
         let x = lparam.signed_loword() as f32;
         let y = lparam.signed_hiword() as f32;
@@ -382,6 +370,7 @@ impl WindowsWindowInner {
         if pressed_button.is_none() && new_position == self.state.mouse_position.get() {
             return Some(1);
         }
+        self.restore_cursor_after_hide();
         self.state.mouse_position.set(new_position);
 
         let Some(mut func) = self.state.callbacks.input.take() else {
@@ -411,7 +400,9 @@ impl WindowsWindowInner {
         self.state.hovered.set(false);
         // The next window's `WM_SETCURSOR` picks its own cursor, so we just clear
         // the flag for tight `is_cursor_visible()` semantics.
-        self.state.cursor_visible.store(true, Ordering::Relaxed);
+        if let Some(platform) = self.platform.upgrade() {
+            platform.restore_cursor_visibility();
+        }
         if let Some(mut callback) = self.state.callbacks.hovered_status_change.take() {
             callback(false);
             self.state
@@ -501,7 +492,7 @@ impl WindowsWindowInner {
 
     fn handle_paste_msg(self: &Rc<Self>) -> Option<isize> {
         let focus_id = self.with_input_handler(|handler| handler.focus_id())??;
-        let item = read_from_clipboard()?;
+        let item = self.platform.upgrade()?.read_from_clipboard()?;
 
         // WM_PASTE can be sent while App is mutably borrowed, so defer both the query and the edit
         // and check that the original field still has focus before pasting.
@@ -835,12 +826,13 @@ impl WindowsWindowInner {
             };
             let saved = *rect;
             let result = DefWindowProcW(handle, WM_NCCALCSIZE, wparam, lparam);
-            // No frame at the top. A maximized window extends past the monitor
-            // by its frame on every side, so keep that much at the top.
-            (*rect).top = saved.top;
-            if self.state.is_maximized() {
-                (*rect).top += (*rect).left - saved.left;
-            }
+            // Maximized windows overhang the monitor by the full frame on every side.
+            let top = if self.state.is_maximized() {
+                (*rect).left - saved.left
+            } else {
+                self.state.border_offset.top_offset.get()
+            };
+            (*rect).top = saved.top + top;
             Some(result.0 as isize)
         }
     }
@@ -848,20 +840,10 @@ impl WindowsWindowInner {
     fn handle_activate_msg(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {
         let activated = wparam.loword() > 0;
 
-        let events = self
-            .state
-            .a11y
-            .try_borrow_mut()
-            .ok()
-            .and_then(|mut a11y| a11y.as_mut()?.adapter.update_window_focus_state(activated));
-        if let Some(events) = events {
-            events.raise();
-        }
-
         let this = self.clone();
 
-        if !activated {
-            this.state.cursor_visible.store(true, Ordering::Relaxed);
+        if !activated && let Some(platform) = self.platform.upgrade() {
+            platform.restore_cursor_visibility();
         }
 
         // When the window is activated (gains focus), reset the modifier tracking state.
@@ -884,6 +866,7 @@ impl WindowsWindowInner {
 
         self.executor
             .spawn(async move {
+                this.state.a11y.update_window_focus(activated);
                 if let Some(mut func) = this.state.callbacks.active_status_change.take() {
                     func(activated);
                     this.state.callbacks.active_status_change.set(Some(func));
@@ -907,16 +890,14 @@ impl WindowsWindowInner {
         if let Some(result) = hidden_titlebar_getobject_result(self.hide_title_bar, lparam) {
             return Some(result);
         }
-        let result = {
-            let mut a11y = self.state.a11y.borrow_mut();
-            let a11y = a11y.as_mut()?;
+        let result = self.state.a11y.with_adapter(|a11y| {
             a11y.adapter.handle_wm_getobject(
                 accesskit_windows::WPARAM(wparam.0),
                 accesskit_windows::LPARAM(lparam.0),
                 &mut a11y.activation_handler,
-            )?
-        };
-        // The borrow above must be dropped before calling `.into()`, because
+            )
+        })?;
+        // Release the adapter before calling `.into()`, because
         // it calls `UiaReturnRawElementProvider` which may send a nested
         // `WM_GETOBJECT` back into this window procedure.
         let lresult: accesskit_windows::LRESULT = result.into();
@@ -933,7 +914,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_dpi_changed_msg(
-        &self,
+        self: &Rc<Self>,
         handle: HWND,
         wparam: WPARAM,
         lparam: LPARAM,
@@ -953,7 +934,23 @@ impl WindowsWindowInner {
             .direct_manipulation
             .set_scale_factor(new_scale_factor);
 
-        if is_maximized {
+        if let Some(requested_client_bounds) = self.state.pending_dpi_change_bounds.take() {
+            let rect = calculate_window_rect(requested_client_bounds, &self.state.border_offset);
+            // SAFETY: `handle` is this window's live HWND and `WM_DPICHANGED` runs on the UI thread.
+            unsafe {
+                SetWindowPos(
+                    handle,
+                    None,
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                )
+                .context("unable to apply requested window bounds after dpi has changed")
+                .log_err();
+            }
+        } else if is_maximized {
             // For a maximized window, Windows suggests its current rect, which has the old
             // DPI's frame. Windows doesn't reliably fix that up: it skips the move when the
             // requested rect equals the current one and the client rect doesn't change, as
@@ -1000,14 +997,47 @@ impl WindowsWindowInner {
             }
         }
 
-        // `WM_SIZE` only arrives if the client area's size in device pixels changed,
-        // but its logical size has changed with the scale either way.
+        // `WM_SIZE` and `WM_MOVE` only arrive if the client area's device-pixel
+        // size or origin changed, but both logical values change with the scale
+        // either way.
+        let mut client_origin = POINT::default();
+        // SAFETY: `handle` is this window's live HWND on the UI thread.
+        if unsafe { ClientToScreen(handle, &mut client_origin) }.as_bool() {
+            self.state.origin.set(logical_point(
+                client_origin.x as f32,
+                client_origin.y as f32,
+                new_scale_factor,
+            ));
+        }
         let mut client = RECT::default();
         unsafe { GetClientRect(handle, &mut client) }.log_err();
         let device_size = size(DevicePixels(client.right), DevicePixels(client.bottom));
         self.handle_size_change(device_size, new_scale_factor, true);
+        self.reconcile_display(handle);
 
         Some(0)
+    }
+
+    pub(crate) fn reconcile_display(self: &Rc<Self>, handle: HWND) {
+        if self.destroyed.get() {
+            return;
+        }
+        // SAFETY: `handle` is this window's live HWND on the UI thread.
+        let monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONULL) };
+        if monitor.is_invalid() {
+            return;
+        }
+        let Some(new_display) =
+            WindowsDisplay::new(WindowsDisplay::display_id_for_monitor(monitor))
+        else {
+            return;
+        };
+        let current = self.state.display.get();
+        if current.handle != monitor {
+            self.set_display(new_display);
+        } else if current.scale_factor() != new_display.scale_factor() {
+            self.state.display.set(new_display);
+        }
     }
 
     fn handle_display_change_msg(self: &Rc<Self>, handle: HWND) -> Option<isize> {
@@ -1226,6 +1256,8 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
+        let show_menu =
+            button == MouseButton::Right && self.hide_title_bar && wparam.0 == HTCAPTION as usize;
         if let Some(mut func) = self.state.callbacks.input.take() {
             let scale_factor = self.state.scale_factor.get();
 
@@ -1240,13 +1272,17 @@ impl WindowsWindowInner {
                 modifiers: current_modifiers(),
                 click_count: 1,
             });
-            let handled = !func(input).propagate;
+            let result = func(input);
             self.state.callbacks.input.set(Some(func));
 
-            if handled {
+            if !result.propagate || (show_menu && result.default_prevented) {
                 return Some(0);
             }
-        } else {
+        }
+
+        if show_menu {
+            self.request_window_menu(lparam);
+            return Some(0);
         }
 
         let last_pressed = self.state.nc_button_pressed.take();
@@ -1285,47 +1321,21 @@ impl WindowsWindowInner {
         None
     }
 
-    fn handle_cursor_changed(&self, lparam: LPARAM) -> Option<isize> {
-        let had_cursor = self.state.current_cursor.get().is_some();
-
-        self.state.current_cursor.set(if lparam.0 == 0 {
-            None
-        } else {
-            Some(HCURSOR(lparam.0 as _))
-        });
-
-        if had_cursor != self.state.current_cursor.get().is_some() {
-            unsafe { SetCursor(self.state.current_cursor.get()) };
-        }
-
-        Some(0)
-    }
-
-    fn handle_set_cursor(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
-        if unsafe { !IsWindowEnabled(handle).as_bool() }
-            || matches!(
-                lparam.loword() as u32,
-                HTLEFT
-                    | HTRIGHT
-                    | HTTOP
-                    | HTTOPLEFT
-                    | HTTOPRIGHT
-                    | HTBOTTOM
-                    | HTBOTTOMLEFT
-                    | HTBOTTOMRIGHT
-            )
-        {
-            return None;
-        }
-        let cursor = if self.state.cursor_visible.load(Ordering::Relaxed) {
-            self.state.current_cursor.get()
-        } else {
-            None
-        };
-        unsafe {
-            SetCursor(cursor);
-        };
-        Some(0)
+    fn handle_set_cursor(&self, lparam: LPARAM) -> Option<isize> {
+        let resizing = matches!(
+            lparam.loword() as u32,
+            HTLEFT
+                | HTRIGHT
+                | HTTOP
+                | HTTOPLEFT
+                | HTTOPRIGHT
+                | HTBOTTOM
+                | HTBOTTOMLEFT
+                | HTBOTTOMRIGHT
+        );
+        self.state.resizing_cursor.set(resizing);
+        self.apply_cursor(self.platform.upgrade()?.cursor_handle())
+            .then_some(1)
     }
 
     fn handle_system_settings_changed(
@@ -1451,12 +1461,63 @@ impl WindowsWindowInner {
             return None;
         }
         match message {
-            WM_GPUI_CURSOR_STYLE_CHANGED => self.handle_cursor_changed(lparam),
             WM_GPUI_FORCE_UPDATE_WINDOW => self.draw_window(handle, true),
             #[cfg(feature = "d3d11")]
             WM_GPUI_GPU_DEVICE_LOST => self.handle_device_lost(lparam),
             WM_GPUI_START_EXTERNAL_DRAG => self.handle_start_external_drag(handle),
+            WM_GPUI_SHOW_WINDOW_MENU => {
+                self.show_system_menu(handle, lparam);
+                Some(0)
+            }
             _ => unreachable!(),
+        }
+    }
+
+    fn show_system_menu(&self, handle: HWND, screen_position: LPARAM) {
+        if self.state.is_fullscreen() || !is_window_presentable(handle) {
+            return;
+        }
+        let maximized = self.state.is_maximized();
+        // SAFETY: The menu belongs to this window and no pointers cross the message loop.
+        unsafe {
+            let menu = GetSystemMenu(handle, false);
+            if menu.is_invalid() {
+                return;
+            }
+            // Unlike Alt+Space, TrackPopupMenu doesn't update the system commands.
+            for (command, enabled) in [
+                (SC_RESTORE, maximized),
+                (SC_MOVE, self.is_movable && !maximized),
+                (SC_SIZE, self.is_resizable && !maximized),
+                (SC_MINIMIZE, self.is_minimizable),
+                (SC_MAXIMIZE, self.is_resizable && !maximized),
+            ] {
+                let state = if enabled {
+                    MF_ENABLED
+                } else {
+                    MF_GRAYED | MF_DISABLED
+                };
+                let _ = EnableMenuItem(menu, command, MF_BYCOMMAND | state);
+            }
+            SetMenuDefaultItem(menu, SC_CLOSE, 0).log_err();
+            let command = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                screen_position.signed_loword().into(),
+                screen_position.signed_hiword().into(),
+                None,
+                handle,
+                None,
+            );
+            if command.0 != 0 && !self.destroyed.get() {
+                PostMessageW(
+                    Some(handle),
+                    WM_SYSCOMMAND,
+                    WPARAM(command.0 as usize),
+                    LPARAM(0),
+                )
+                .log_err();
+            }
         }
     }
 
@@ -1494,8 +1555,14 @@ impl WindowsWindowInner {
         let graphics = lparam.0 as *const GraphicsSession;
         // The sender keeps the graphics handle alive for the synchronous message.
         let graphics = unsafe { &*graphics };
-        if let Err(err) = graphics.recover_renderer(&mut self.state.renderer.borrow_mut()) {
-            panic!("Device lost: {err}");
+        match &mut *self.state.renderer.borrow_mut() {
+            crate::graphics::GraphicsRenderer::D3D11(renderer) => {
+                if let Err(err) = graphics.recover_renderer(renderer) {
+                    panic!("Device lost: {err}");
+                }
+            }
+            #[cfg(test)]
+            crate::graphics::GraphicsRenderer::Unrendered => return Some(0),
         }
         // Make sure the first `draw_window` after recovery (whether it comes
         // from the forced WM_GPUI_FORCE_UPDATE_WINDOW or a stray WM_PAINT in
@@ -1599,10 +1666,10 @@ impl WindowsWindowInner {
 
     /// Clear the hidden flag and restore the cursor immediately
     fn restore_cursor_after_hide(&self) {
-        if !self.state.cursor_visible.swap(true, Ordering::Relaxed) {
-            unsafe {
-                SetCursor(self.state.current_cursor.get());
-            }
+        if let Some(platform) = self.platform.upgrade()
+            && platform.restore_cursor_visibility()
+        {
+            self.apply_cursor(platform.cursor_handle());
         }
     }
 
