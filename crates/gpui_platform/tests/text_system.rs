@@ -233,6 +233,7 @@ fn variable_font_lays_out_text_at_the_requested_weight() -> Result<()> {
             })?;
             let layout = text_system.layout_line("l", px(16.), &[FontRun { font_id, len: 1 }]);
             let run = layout.runs.first().context("no run for 'l'")?;
+            assert_eq!(run.font_id, font_id);
             let glyph = run.glyphs.first().context("no glyph for 'l'")?;
             glyph_ink_width(&*text_system, run.font_id, glyph.id)
         })
@@ -241,6 +242,72 @@ fn variable_font_lays_out_text_at_the_requested_weight() -> Result<()> {
         widths.is_sorted_by(|a, b| a < b),
         "laid out stems at 100, 400 and 900 should widen, got {widths:?}"
     );
+    Ok(())
+}
+
+#[cfg(target_vendor = "apple")]
+#[test]
+fn variable_font_reuses_clamped_weights() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![Cow::Borrowed(WEIGHT_AXIS_FONT)])?;
+    let select = |weight| {
+        text_system.font_id(&Font {
+            weight: FontWeight(weight),
+            ..font("GpuiTestWeightAxis")
+        })
+    };
+    let thin = select(80.)?;
+    assert_eq!(thin, select(90.)?);
+    assert_eq!(thin, select(100.)?);
+    Ok(())
+}
+
+#[cfg(target_vendor = "apple")]
+#[test]
+fn variable_font_keeps_run_ids_across_feature_changes() -> Result<()> {
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![Cow::Borrowed(WEIGHT_AXIS_FONT)])?;
+    let primary = Font {
+        weight: FontWeight(550.),
+        ..font("GpuiTestWeightAxis")
+    };
+    let first = text_system.font_id(&primary)?;
+    let second = text_system.font_id(&Font {
+        features: FontFeatures::new([("liga".parse()?, 0)]),
+        ..primary
+    })?;
+    assert_ne!(first, second);
+    let runs = [first, second].map(|font_id| FontRun { font_id, len: 1 });
+    let layout = text_system.layout_line("ll", px(16.), &runs);
+    let ids = layout
+        .runs
+        .iter()
+        .map(|run| run.font_id)
+        .collect::<Vec<_>>();
+    assert_eq!(ids, [first, second]);
+    Ok(())
+}
+
+#[cfg(target_vendor = "apple")]
+#[test]
+fn variable_font_ignores_inverted_weight_bounds() -> Result<()> {
+    let mut bytes = WEIGHT_AXIS_FONT.to_vec();
+    // In this fixture the first fvar axis is wght. Swap its 16.16 minimum and maximum.
+    let axis = bytes.windows(4).position(|tag| tag == b"wght").unwrap();
+    let bounds = &mut bytes[axis + 4..axis + 16];
+    assert_eq!(bounds[..4], (100_i32 << 16).to_be_bytes());
+    assert_eq!(bounds[8..], (900_i32 << 16).to_be_bytes());
+    let (minimum, maximum) = bounds.split_at_mut(8);
+    minimum[..4].swap_with_slice(maximum);
+
+    let text_system = gpui_platform::current_text_system();
+    text_system.add_fonts(vec![Cow::Owned(bytes)])?;
+    let regular = text_system.font_id(&font("GpuiTestWeightAxis"))?;
+    let bold = text_system.font_id(&Font {
+        weight: FontWeight::BOLD,
+        ..font("GpuiTestWeightAxis")
+    })?;
+    assert_eq!(regular, bold);
     Ok(())
 }
 

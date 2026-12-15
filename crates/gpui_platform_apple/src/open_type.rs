@@ -25,7 +25,7 @@ use core_text::{
     },
 };
 use font_kit::font::Font as FontKitFont;
-use gpui::{FontFallbacks, FontFeatures};
+use gpui::{FontFallbacks, FontFeatures, FontWeight};
 use objc2_core_text::{kCTFontOpenTypeFeatureTag, kCTFontOpenTypeFeatureValue};
 
 use crate::text_system::utf16_cf_string;
@@ -104,59 +104,77 @@ pub(crate) fn apply_features_and_fallbacks(
 /// The `wght` variation axis, by its OpenType tag.
 const WEIGHT_AXIS: i64 = u32::from_be_bytes(*b"wght") as i64;
 
-/// A copy of `font` drawn at `weight` on its `wght` axis, clamped to the axis. `None` when the font
-/// has no `wght` axis or is already at that weight, as a variable font's named instances are.
-pub(crate) fn copy_at_weight(font: &FontKitFont, weight: f32) -> Option<FontKitFont> {
-    unsafe extern "C" {
-        static kCTFontVariationAxisIdentifierKey: CFStringRef;
-        static kCTFontVariationAxisMinimumValueKey: CFStringRef;
-        static kCTFontVariationAxisMaximumValueKey: CFStringRef;
-        static kCTFontVariationAxisDefaultValueKey: CFStringRef;
-        fn CTFontCopyVariation(font: CTFontRef) -> CFDictionaryRef;
-    }
-    let native_font = font.native_font();
-    let axis_value = |axis: &CFDictionary<CFString, CFType>, key: CFStringRef| {
-        axis.find(key)?.downcast::<CFNumber>()?.to_f64()
-    };
-    // SAFETY: the keys are immutable string constants Core Text exports.
-    let (identifier_key, minimum_key, maximum_key, default_key) = unsafe {
-        (
-            kCTFontVariationAxisIdentifierKey,
-            kCTFontVariationAxisMinimumValueKey,
-            kCTFontVariationAxisMaximumValueKey,
-            kCTFontVariationAxisDefaultValueKey,
-        )
-    };
-    let axes = native_font.get_variation_axes()?;
-    let weight_axis = axes
-        .iter()
-        .find(|axis| axis_value(axis, identifier_key) == Some(WEIGHT_AXIS as f64))?;
-    let minimum = axis_value(&weight_axis, minimum_key)?;
-    let maximum = axis_value(&weight_axis, maximum_key)?;
-    let default = axis_value(&weight_axis, default_key)?;
+/// The range and current coordinate of a variable face's weight axis.
+#[derive(Clone, Copy)]
+pub(crate) struct WeightAxis {
+    min: f64,
+    max: f64,
+    pub(crate) current: f64,
+}
 
-    let weight_axis = CFNumber::from(WEIGHT_AXIS);
-    // SAFETY: `native_font` is a valid font. The function follows the Create Rule, so a non-null
-    // result is owned here and wrapped exactly once. It holds only non-default axis values.
-    let current = unsafe {
-        let variation = CTFontCopyVariation(native_font.as_concrete_TypeRef());
-        (!variation.is_null())
-            .then(|| CFDictionary::<CFNumber, CFNumber>::wrap_under_create_rule(variation))
-            .and_then(|variation| variation.find(&weight_axis)?.to_f64())
-            .unwrap_or(default)
-    };
-    let weight = f64::from(weight).clamp(minimum, maximum);
-    if weight == current {
-        return None;
+impl WeightAxis {
+    pub(crate) fn of(native_font: &CTFont) -> Option<Self> {
+        unsafe extern "C" {
+            static kCTFontVariationAxisIdentifierKey: CFStringRef;
+            static kCTFontVariationAxisMinimumValueKey: CFStringRef;
+            static kCTFontVariationAxisMaximumValueKey: CFStringRef;
+            static kCTFontVariationAxisDefaultValueKey: CFStringRef;
+            fn CTFontCopyVariation(font: CTFontRef) -> CFDictionaryRef;
+        }
+        let axis_value = |axis: &CFDictionary<CFString, CFType>, key: CFStringRef| {
+            axis.find(key)?.downcast::<CFNumber>()?.to_f64()
+        };
+        // SAFETY: the keys are immutable string constants Core Text exports.
+        let (identifier_key, minimum_key, maximum_key, default_key) = unsafe {
+            (
+                kCTFontVariationAxisIdentifierKey,
+                kCTFontVariationAxisMinimumValueKey,
+                kCTFontVariationAxisMaximumValueKey,
+                kCTFontVariationAxisDefaultValueKey,
+            )
+        };
+        let axes = native_font.get_variation_axes()?;
+        let weight_axis = axes
+            .iter()
+            .find(|axis| axis_value(axis, identifier_key) == Some(WEIGHT_AXIS as f64))?;
+        let min = axis_value(&weight_axis, minimum_key)?;
+        let max = axis_value(&weight_axis, maximum_key)?;
+        let default = axis_value(&weight_axis, default_key)?;
+        // Core Text can expose inverted bounds from a malformed fvar table.
+        if !min.is_finite() || !max.is_finite() || min > max {
+            return None;
+        }
+
+        let weight_axis = CFNumber::from(WEIGHT_AXIS);
+        // SAFETY: `native_font` is a valid font. The function follows the Create Rule, so a non-null
+        // result is owned here and wrapped exactly once. It holds only non-default axis values.
+        let current = unsafe {
+            let variation = CTFontCopyVariation(native_font.as_concrete_TypeRef());
+            (!variation.is_null())
+                .then(|| CFDictionary::<CFNumber, CFNumber>::wrap_under_create_rule(variation))
+                .and_then(|variation| variation.find(&weight_axis)?.to_f64())
+                .unwrap_or(default)
+        };
+        Some(Self { min, max, current })
     }
 
-    let variation = CFDictionary::from_CFType_pairs(&[(weight_axis, CFNumber::from(weight))]);
-    // SAFETY: `kCTFontVariationAttribute` is an immutable string constant Core Text exports.
-    let variation_key = unsafe { CFString::wrap_under_get_rule(kCTFontVariationAttribute) };
-    let descriptor = core_text::font_descriptor::new_from_attributes(
-        &CFDictionary::from_CFType_pairs(&[(variation_key, variation.as_CFType())]),
-    );
-    Some(copy_with_attributes(font, &descriptor))
+    /// Return the new axis position only if the requested weight changes the face.
+    pub(crate) fn at_weight(self, weight: FontWeight) -> Option<Self> {
+        let current = f64::from(weight.0).clamp(self.min, self.max);
+        (weight.0.is_finite() && current != self.current).then_some(Self { current, ..self })
+    }
+
+    pub(crate) fn apply(self, font: &FontKitFont) -> FontKitFont {
+        let weight_axis = CFNumber::from(WEIGHT_AXIS);
+        let variation =
+            CFDictionary::from_CFType_pairs(&[(weight_axis, CFNumber::from(self.current))]);
+        // SAFETY: `kCTFontVariationAttribute` is an immutable string constant Core Text exports.
+        let variation_key = unsafe { CFString::wrap_under_get_rule(kCTFontVariationAttribute) };
+        let descriptor = core_text::font_descriptor::new_from_attributes(
+            &CFDictionary::from_CFType_pairs(&[(variation_key, variation.as_CFType())]),
+        );
+        copy_with_attributes(font, &descriptor)
+    }
 }
 
 /// A copy of `font` with the attributes of `descriptor` added to its own.
